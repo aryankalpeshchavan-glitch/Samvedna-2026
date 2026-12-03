@@ -18,6 +18,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { getIntelligenceDecision, simulateWhatIf } from '../../services/api';
+import { isValidCoordinate } from '../../services/location';
 import { DecisionResponse, WhatIfResponse, classifyRiskLevel } from '../../types/api';
 
 interface WhyRiskModalProps {
@@ -57,11 +58,18 @@ export const WhyRiskModal: React.FC<WhyRiskModalProps> = ({
   const [whatIfError, setWhatIfError] = useState<string | null>(null);
   const [isWhatIfForbidden, setIsWhatIfForbidden] = useState(false);
 
-  const effectiveLat = lat ?? 26.1445;
-  const effectiveLng = lng ?? 91.7362;
+  const hasCoords = isValidCoordinate(lat, lng);
+  const effectiveLat = hasCoords ? (lat as number) : null;
+  const effectiveLng = hasCoords ? (lng as number) : null;
 
   // Fetch Real Decision from Backend on modal open
   const fetchDecision = useCallback(() => {
+    if (effectiveLat === null || effectiveLng === null) {
+      setIsDecisionLoading(false);
+      setDecision(null);
+      setDecisionError('No valid coordinates selected. Click "My Area" or select a monitoring station/risk zone first.');
+      return;
+    }
     setIsDecisionLoading(true);
     setDecisionError(null);
     getIntelligenceDecision({
@@ -84,6 +92,10 @@ export const WhyRiskModal: React.FC<WhyRiskModalProps> = ({
 
   // Run What-If Simulation
   const runWhatIf = useCallback(async (rainfallMm: number) => {
+    if (effectiveLat === null || effectiveLng === null) {
+      setWhatIfError('No valid coordinates selected for What-If simulation.');
+      return;
+    }
     setIsWhatIfLoading(true);
     setWhatIfError(null);
     setIsWhatIfForbidden(false);
@@ -173,7 +185,9 @@ export const WhyRiskModal: React.FC<WhyRiskModalProps> = ({
                 {locationName || t('home.whyRisk')}
               </h2>
               <span className="text-[11px] font-mono text-[#536A72]">
-                Coords: {effectiveLat.toFixed(4)}° N, {effectiveLng.toFixed(4)}° E
+                {effectiveLat !== null && effectiveLng !== null
+                  ? `Coords: ${effectiveLat.toFixed(4)}° N, ${effectiveLng.toFixed(4)}° E`
+                  : 'Coords: Not detected'}
               </span>
             </div>
           </div>

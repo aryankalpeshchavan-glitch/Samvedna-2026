@@ -1,20 +1,25 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { LocationData } from '../types/emergency';
-import { getCurrentLocation, getCachedLocation } from '../services/location';
+import { getCurrentLocation, getCachedLocation, subscribeLocation } from '../services/location';
 
-export function useLocationStatus(): { location: LocationData; refreshLocation: () => Promise<LocationData> } {
+export function useLocationStatus(): {
+  location: LocationData;
+  refreshLocation: (forceFresh?: boolean) => Promise<LocationData>;
+} {
   const [location, setLocation] = useState<LocationData>(getCachedLocation());
 
-  const refreshLocation = async () => {
+  const refreshLocation = useCallback(async (forceFresh = false) => {
     setLocation((prev) => ({ ...prev, status: 'REQUESTING_LOCATION' }));
-    const loc = await getCurrentLocation();
+    const loc = await getCurrentLocation(forceFresh);
     setLocation(loc);
     return loc;
-  };
+  }, []);
 
   useEffect(() => {
-    refreshLocation();
-  }, []);
+    const unsub = subscribeLocation((loc) => setLocation(loc));
+    refreshLocation(false);
+    return unsub;
+  }, [refreshLocation]);
 
   return { location, refreshLocation };
 }

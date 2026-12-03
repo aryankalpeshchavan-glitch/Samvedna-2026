@@ -1,4 +1,4 @@
-import React, { useRef, useEffect, useState } from 'react';
+import React, { useRef, useEffect, useState, useCallback } from 'react';
 import { SosButton } from '../components/emergency/SosButton';
 import { LocationData, NetworkStatusType, SosState, SosStatusDetail } from '../types/emergency';
 import { SosStateViewer } from '../components/emergency/SosStateViewer';
@@ -14,13 +14,14 @@ import { SafeRouteOverlay } from '../components/interactive/SafeRouteOverlay';
 import { StoryModeModal } from '../components/interactive/StoryModeModal';
 import { EmergencyModeBanner } from '../components/emergency/EmergencyModeBanner';
 import { PhoneCall, AlertOctagon, ShieldAlert, Loader2 } from 'lucide-react';
-import { getRisk, getIncidents, getAuthInfo, AuthInfo, logout } from '../services/api';
-import { RiskZoneOut, IncidentOut } from '../types/api';
+import { getRisk, getIncidents, getAuthInfo, AuthInfo, assessLocationCoverage } from '../services/api';
+import { isValidCoordinate } from '../services/location';
+import { RiskZoneOut, IncidentOut, RiskCoverageOut } from '../types/api';
 import { useTranslation } from '../i18n/LanguageContext';
 
 interface HomeProps {
   location: LocationData;
-  refreshLocation: () => void;
+  refreshLocation: (forceFresh?: boolean) => Promise<LocationData>;
   networkStatus: NetworkStatusType;
   sosState: SosState;
   statusDetail: SosStatusDetail;
@@ -72,23 +73,35 @@ export const Home: React.FC<HomeProps> = ({
   const [hoveredStateName, setHoveredStateName] = useState<string | null>(null);
   const [showSafeRoute, setShowSafeRoute] = useState(false);
   const [isEmergencyMode, setIsEmergencyMode] = useState(false);
+  const [focusLocation, setFocusLocation] = useState<{ lng: number; lat: number; zoom?: number; seq: number } | null>(null);
+  const [resetViewSeq, setResetViewSeq] = useState(0);
+
+  // My Area real location & ML assessment state
+  const [myAreaOpen, setMyAreaOpen] = useState(false);
+  const [isMyAreaLoading, setIsMyAreaLoading] = useState(false);
+  const [myAreaCoverage, setMyAreaCoverage] = useState<RiskCoverageOut | null>(null);
+  const [myAreaError, setMyAreaError] = useState<string | null>(null);
 
   // Live Risk State
   const [riskZones, setRiskZones] = useState<RiskZoneOut[]>([]);
   const [isRiskLoading, setIsRiskLoading] = useState(false);
   const [riskError, setRiskError] = useState<string | null>(null);
+  const riskAbortRef = useRef<AbortController | null>(null);
+  const incidentsAbortRef = useRef<AbortController | null>(null);
+  const myAreaAbortRef = useRef<AbortController | null>(null);
 
-  const fetchLiveRisk = async () => {
+  const fetchLiveRisk = useCallback(async () => {
+    riskAbortRef.current?.abort();
+    const controller = new AbortController();
+    riskAbortRef.current = controller;
     setIsRiskLoading(true);
     setRiskError(null);
     try {
-      const data = await getRisk(undefined, '24h', 2);
-      if (Array.isArray(data)) {
-        setRiskZones(data);
-      } else {
-        setRiskZones([]);
-      }
+      const data = await getRisk(undefined, '24h', 2, controller.signal);
+      if (controller.signal.aborted) return;
+      setRiskZones(Array.isArray(data) ? data : []);
     } catch (err: any) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) return;
       console.error('[Home] Failed to fetch live risk data:', err);
       if (err?.status === 401) {
         setRiskError(null);
@@ -97,26 +110,37 @@ export const Home: React.FC<HomeProps> = ({
         setRiskError(err?.message || 'Live Risk Telemetry Unavailable');
       }
     } finally {
-      setIsRiskLoading(false);
+      if (!controller.signal.aborted) {
+        setIsRiskLoading(false);
+      }
     }
-  };
+  }, []);
 
-  // Live Incidents State
+  // Live Incidents State (authenticated sessions only — avoids unauthenticated 401 polling noise)
   const [incidents, setIncidents] = useState<IncidentOut[]>([]);
   const [isIncidentsLoading, setIsIncidentsLoading] = useState(false);
   const [incidentsError, setIncidentsError] = useState<string | null>(null);
 
-  const fetchLiveIncidents = async () => {
+  const fetchLiveIncidents = useCallback(async () => {
+    if (authInfo.status !== 'authenticated') {
+      incidentsAbortRef.current?.abort();
+      setIncidents([]);
+      setIncidentsError(null);
+      setIsIncidentsLoading(false);
+      return;
+    }
+
+    incidentsAbortRef.current?.abort();
+    const controller = new AbortController();
+    incidentsAbortRef.current = controller;
     setIsIncidentsLoading(true);
     setIncidentsError(null);
     try {
-      const data = await getIncidents(undefined, undefined, undefined, 2);
-      if (Array.isArray(data)) {
-        setIncidents(data);
-      } else {
-        setIncidents([]);
-      }
+      const data = await getIncidents(undefined, undefined, undefined, 2, controller.signal);
+      if (controller.signal.aborted) return;
+      setIncidents(Array.isArray(data) ? data : []);
     } catch (err: any) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) return;
       console.warn('[Home] Failed to fetch live incidents:', err);
       if (err?.status === 401) {
         setIncidentsError(null);
@@ -125,18 +149,17 @@ export const Home: React.FC<HomeProps> = ({
         setIncidentsError(err?.message || 'Live Incident Telemetry Unavailable');
       }
     } finally {
-      setIsIncidentsLoading(false);
+      if (!controller.signal.aborted) {
+        setIsIncidentsLoading(false);
+      }
     }
-  };
+  }, [authInfo.status]);
 
-  // Immediate First-Load Data Initialization
+  // First-Load + Auth-Change Refresh + Non-overlapping Polling
   useEffect(() => {
     fetchLiveRisk();
     fetchLiveIncidents();
-  }, [authInfo.status]);
 
-  // Periodic Telemetry Refresh (Every 15 seconds)
-  useEffect(() => {
     const handleRefresh = () => {
       fetchLiveRisk();
       fetchLiveIncidents();
@@ -146,6 +169,14 @@ export const Home: React.FC<HomeProps> = ({
     return () => {
       window.removeEventListener('crisiscore-refresh-telemetry', handleRefresh);
       clearInterval(interval);
+      riskAbortRef.current?.abort();
+      incidentsAbortRef.current?.abort();
+    };
+  }, [fetchLiveRisk, fetchLiveIncidents]);
+
+  useEffect(() => {
+    return () => {
+      myAreaAbortRef.current?.abort();
     };
   }, []);
 
@@ -164,18 +195,53 @@ export const Home: React.FC<HomeProps> = ({
     setSelectedCitizenReport(null);
     setSelectedRiskZone(null);
     setShowSafeRoute(false);
+    setMyAreaOpen(false);
+    setResetViewSeq((n) => n + 1);
   };
 
-  const handleMyAreaClick = () => {
-    refreshLocation();
+  const handleMyAreaClick = async () => {
+    myAreaAbortRef.current?.abort();
+    const controller = new AbortController();
+    myAreaAbortRef.current = controller;
+
     setSelectedState(null);
     setSelectedStation(null);
     setSelectedCitizenReport(null);
     setSelectedRiskZone(null);
+    setMyAreaOpen(true);
+    setIsMyAreaLoading(true);
+    setMyAreaError(null);
+    setMyAreaCoverage(null);
+
+    try {
+      const detected = await refreshLocation(true);
+      if (controller.signal.aborted) return;
+
+      if (detected.status !== 'LOCATION_DETECTED' || !isValidCoordinate(detected.latitude, detected.longitude)) {
+        return;
+      }
+
+      const lat = detected.latitude as number;
+      const lng = detected.longitude as number;
+      setFocusLocation({ lng, lat, zoom: 9.8, seq: Date.now() });
+
+      const coverage = await assessLocationCoverage(lat, lng, true, controller.signal);
+      if (controller.signal.aborted) return;
+      setMyAreaCoverage(coverage);
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) return;
+      setMyAreaError(err?.message || 'Failed to retrieve My Area ML coverage assessment.');
+    } finally {
+      if (!controller.signal.aborted) {
+        setIsMyAreaLoading(false);
+      }
+    }
   };
 
-  const userLngLat: [number, number] | null =
-    location.longitude && location.latitude ? [location.longitude, location.latitude] : [91.7362, 26.1445];
+  const hasValidUserCoords = isValidCoordinate(location.latitude, location.longitude);
+  const userLngLat: [number, number] | null = hasValidUserCoords
+    ? [location.longitude as number, location.latitude as number]
+    : null;
 
   return (
     <div ref={containerRef} className="pb-16 lg:pb-4 font-sans space-y-3">
@@ -235,10 +301,24 @@ export const Home: React.FC<HomeProps> = ({
           onRetryIncidents={fetchLiveIncidents}
           showSafeRoute={showSafeRoute}
           userLocation={userLngLat}
-          onSelectState={setSelectedState}
-          onSelectStation={setSelectedStation}
-          onSelectCitizenReport={setSelectedCitizenReport}
-          onSelectRiskZone={setSelectedRiskZone}
+          focusLocation={focusLocation}
+          resetViewSeq={resetViewSeq}
+          onSelectState={(state) => {
+            setSelectedState(state);
+            if (state) setMyAreaOpen(false);
+          }}
+          onSelectStation={(st) => {
+            setSelectedStation(st);
+            if (st) setMyAreaOpen(false);
+          }}
+          onSelectCitizenReport={(rep) => {
+            setSelectedCitizenReport(rep);
+            if (rep) setMyAreaOpen(false);
+          }}
+          onSelectRiskZone={(zone) => {
+            setSelectedRiskZone(zone);
+            if (zone) setMyAreaOpen(false);
+          }}
           onHoverState={setHoveredStateName}
         />
 
@@ -252,6 +332,13 @@ export const Home: React.FC<HomeProps> = ({
           selectedStation={selectedStation}
           selectedCitizenReport={selectedCitizenReport}
           selectedRiskZone={selectedRiskZone}
+          location={location}
+          myAreaOpen={myAreaOpen}
+          isMyAreaLoading={isMyAreaLoading}
+          myAreaCoverage={myAreaCoverage}
+          myAreaError={myAreaError}
+          onCloseMyArea={() => setMyAreaOpen(false)}
+          onRetryMyArea={handleMyAreaClick}
           showSafeRoute={showSafeRoute}
           isEmergencyMode={isEmergencyMode}
           onToggleEmergencyMode={() => setIsEmergencyMode(!isEmergencyMode)}
@@ -303,13 +390,13 @@ export const Home: React.FC<HomeProps> = ({
         isOpen={isWhyRiskOpen}
         onClose={() => setIsWhyRiskOpen(false)}
         onShowRoute={() => setShowSafeRoute(true)}
-        lat={selectedRiskZone?.lat ?? selectedStation?.lat ?? (location.latitude || 26.1445)}
-        lng={selectedRiskZone?.lng ?? selectedStation?.lng ?? (location.longitude || 91.7362)}
+        lat={selectedRiskZone?.lat ?? selectedStation?.lat ?? selectedState?.center[0] ?? (hasValidUserCoords ? location.latitude : null)}
+        lng={selectedRiskZone?.lng ?? selectedStation?.lng ?? selectedState?.center[1] ?? (hasValidUserCoords ? location.longitude : null)}
         zoneId={selectedRiskZone?.id}
         locationName={
           selectedRiskZone
             ? `Risk Zone (${selectedRiskZone.id.slice(0, 8)}...)`
-            : (selectedStation?.name ?? selectedState?.name ?? 'My Current Location')
+            : (selectedStation?.name ?? selectedState?.name ?? (hasValidUserCoords ? 'My Current Location' : 'No Location Selected'))
         }
       />
 

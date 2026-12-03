@@ -37,6 +37,7 @@ class RiskPredictionRequest(BaseModel):
     lng: float = Field(..., ge=-180, le=180)
     horizon_hours: Optional[int] = 24
     features: Optional[dict[str, Any]] = None
+    resolve_live: bool = False
 
 
 class RiskPredictionResponse(BaseModel):
@@ -50,7 +51,21 @@ class RiskPredictionResponse(BaseModel):
     state: Optional[str] = None
     district: Optional[str] = None
     threshold: Optional[float] = None
+    early_warning: Optional[bool] = None
     prediction_time: Optional[str] = None
+    input_source: Optional[str] = None
+
+
+class RiskCoverageOut(BaseModel):
+    in_coverage: bool
+    coverage_region: str = "Northeast India (NER)"
+    data_status: str
+    message: str
+    lat: float
+    lng: float
+    prediction: Optional[RiskPredictionResponse] = None
+    nearest_zone_distance_km: Optional[float] = None
+    environmental_inputs: Optional[dict[str, Any]] = None
 
 
 class CurrentRiskResponse(BaseModel):

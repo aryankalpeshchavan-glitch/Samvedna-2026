@@ -22,34 +22,35 @@ export const EmergencyModeBanner: React.FC<EmergencyModeBannerProps> = ({
           <ShieldAlert className="w-6 h-6 text-[#FAF9F3] shrink-0 animate-pulse" />
           <div>
             <div className="flex items-center space-x-1.5 mb-1">
-              <span className="px-1.5 py-0.5 rounded text-[9px] font-mono font-bold bg-white/20 text-white border border-white/30">
+              <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-[#202622]/75 text-[#FAF9F3] border border-[#FAF9F3]/40">
                 SCENARIO / NOT A LIVE EVACUATION
               </span>
             </div>
-            <h3 className="text-lg font-heading font-black tracking-wide uppercase">
+            <h3 className="text-lg font-heading font-black tracking-wide uppercase text-[#FAF9F3]">
               {t('evac.title')}
             </h3>
           </div>
         </div>
         <button
           onClick={onExitEmergencyMode}
-          className="text-[#FAF9F3]/70 hover:text-white p-1 rounded-full hover:bg-black/20"
+          className="text-[#FAF9F3] hover:text-white p-1.5 rounded-full bg-black/25 hover:bg-black/40 cursor-pointer transition-colors"
           title="Exit Emergency Mode"
+          aria-label="Exit Emergency Mode"
         >
           <X className="w-5 h-5" />
         </button>
       </div>
 
-      <p className="text-xs sm:text-sm text-[#FAF9F3]/90 font-medium leading-relaxed">
+      <p className="text-xs sm:text-sm text-[#FAF9F3] font-medium leading-relaxed">
         {t('evac.subtitle')}
       </p>
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs font-mono pt-1">
-        <div className="p-2.5 rounded-xl bg-black/20 border border-white/10 flex items-center space-x-2">
-          <MapPin className="w-4 h-4 text-[#D88A32] shrink-0" />
+        <div className="p-2.5 rounded-xl bg-black/30 border border-white/25 text-[#FAF9F3] flex items-center space-x-2">
+          <MapPin className="w-4 h-4 text-[#FFD54F] shrink-0" />
           <span>AVOID: <strong>{MOCK_SAFE_ROUTE.blockedRoads[0]}</strong></span>
         </div>
-        <div className="p-2.5 rounded-xl bg-black/20 border border-white/10 flex items-center space-x-2">
+        <div className="p-2.5 rounded-xl bg-black/30 border border-white/25 text-[#FAF9F3] flex items-center space-x-2">
           <Navigation className="w-4 h-4 text-[#FAF9F3] shrink-0" />
           <span>SHELTER: <strong>{MOCK_SAFE_ROUTE.shelterName}</strong></span>
         </div>
@@ -68,8 +69,8 @@ export const EmergencyModeBanner: React.FC<EmergencyModeBannerProps> = ({
           <AudioAlertButton text={`${t('evac.title')}. ${t('evac.subtitle')}`} size="sm" />
         </div>
 
-        <span className="text-[11px] font-mono text-[#FAF9F3]/70">
-          Source: Regional Disaster Authority
+        <span className="text-[11px] font-mono text-[#FAF9F3]/95">
+          Demonstration Route • Not Active Evacuation Order
         </span>
       </div>
     </div>

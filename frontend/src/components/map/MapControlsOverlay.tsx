@@ -1,11 +1,12 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { MapLayerMode, MapViewStyle, NeStateInfo, MonitoringPoint } from '../../types/map';
-import { CitizenMapReport } from '../../types/emergency';
+import { CitizenMapReport, LocationData } from '../../types/emergency';
 import { useTranslation } from '../../i18n/LanguageContext';
 import { useClickOutside } from '../../hooks/useClickOutside';
-import { Compass, RotateCcw, MapPin, X, Activity, Mountain, CloudRain, Droplets, Gauge, Sparkles, Navigation, Layers, HelpCircle, Globe, Check, ChevronDown, CheckCircle2 } from 'lucide-react';
-import { RiskZoneOut, classifyRiskLevel } from '../../types/api';
+import { Compass, RotateCcw, MapPin, X, Activity, Mountain, CloudRain, Droplets, Gauge, Sparkles, Navigation, Layers, HelpCircle, Globe, Check, ChevronDown, CheckCircle2, Loader2, AlertTriangle, RefreshCw } from 'lucide-react';
+import { RiskZoneOut, RiskCoverageOut, classifyRiskLevel } from '../../types/api';
 import { verifyIncident, isOperationsUser } from '../../services/api';
+import { isValidCoordinate } from '../../services/location';
 
 interface MapControlsOverlayProps {
   mapViewStyle?: MapViewStyle;
@@ -17,6 +18,13 @@ interface MapControlsOverlayProps {
   selectedStation: MonitoringPoint | null;
   selectedCitizenReport: CitizenMapReport | null;
   selectedRiskZone?: RiskZoneOut | null;
+  location?: LocationData;
+  myAreaOpen?: boolean;
+  isMyAreaLoading?: boolean;
+  myAreaCoverage?: RiskCoverageOut | null;
+  myAreaError?: string | null;
+  onCloseMyArea?: () => void;
+  onRetryMyArea?: () => void;
   showSafeRoute: boolean;
   isEmergencyMode: boolean;
   onToggleEmergencyMode: () => void;
@@ -39,6 +47,13 @@ export const MapControlsOverlay: React.FC<MapControlsOverlayProps> = ({
   selectedStation,
   selectedCitizenReport,
   selectedRiskZone,
+  location,
+  myAreaOpen = false,
+  isMyAreaLoading = false,
+  myAreaCoverage = null,
+  myAreaError = null,
+  onCloseMyArea,
+  onRetryMyArea,
   showSafeRoute,
   isEmergencyMode,
   onToggleEmergencyMode,
@@ -75,20 +90,20 @@ export const MapControlsOverlay: React.FC<MapControlsOverlayProps> = ({
   }, [showMapViewMenu, showLayersMenu]);
 
   return (
-    <div className="absolute inset-0 pointer-events-none p-4 flex flex-col justify-between z-10 font-sans">
+    <div className="absolute inset-0 pointer-events-none p-2.5 sm:p-4 flex flex-col justify-between z-10 font-sans overflow-hidden">
       {/* Top Floating Control Header Bar */}
-      <div className="flex items-center justify-between pointer-events-auto">
-        <div className="flex items-center space-x-2.5 bg-[#FAF9F3]/90 backdrop-blur-md px-3.5 py-2 rounded-xl border border-[#C7B89B]/50 shadow-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2 pointer-events-auto">
+        <div className="flex items-center space-x-2 bg-[#FAF9F3]/95 backdrop-blur-md px-2.5 sm:px-3.5 py-1.5 sm:py-2 rounded-xl border border-[#C7B89B]/50 shadow-sm max-w-full">
           <Compass className="w-4 h-4 text-[#23483A] shrink-0" />
-          <span className="font-heading text-xs font-bold text-[#202622] tracking-wide uppercase">
+          <span className="font-heading text-[11px] sm:text-xs font-bold text-[#202622] tracking-wide uppercase whitespace-nowrap">
             {t('controls.regionHeader')}
           </span>
           <button
             onClick={onToggleEmergencyMode}
-            className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold border transition-colors cursor-pointer ${
+            className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
               isEmergencyMode
-                ? 'bg-[#8E2F2B] text-[#FAF9F3] border-[#8E2F2B] animate-pulse'
-                : 'bg-[#D88A32]/15 text-[#D88A32] border-[#D88A32]/30 hover:bg-[#D88A32]/30'
+                ? 'bg-[#8E2F2B] text-[#FAF9F3] border-[#8E2F2B]'
+                : 'bg-[#D88A32]/20 text-[#7A4915] border-[#D88A32]/50 hover:bg-[#D88A32]/30'
             }`}
           >
             {isEmergencyMode ? t('controls.emergencyMode') : t('controls.watchMode')}
@@ -96,7 +111,7 @@ export const MapControlsOverlay: React.FC<MapControlsOverlayProps> = ({
         </div>
 
         {/* Top-Right Control Group: [ MAP VIEW ▾ ] [ STORY MODE ] [ RESET ] */}
-        <div className="flex items-center space-x-2">
+        <div className="flex items-center space-x-1.5 sm:space-x-2 shrink-0">
           {/* MAP VIEW SWITCHER POPOVER */}
           <div ref={mapViewMenuRef} className="relative">
             <button
@@ -158,10 +173,11 @@ export const MapControlsOverlay: React.FC<MapControlsOverlayProps> = ({
 
           <button
             onClick={onOpenStoryMode}
-            className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-heading font-bold bg-[#FAF9F3]/90 backdrop-blur-md text-[#23483A] border border-[#23483A]/30 hover:bg-[#23483A] hover:text-[#FAF9F3] transition-colors shadow-sm cursor-pointer"
+            className="flex items-center space-x-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-heading font-bold bg-[#FAF9F3]/95 backdrop-blur-md text-[#23483A] border border-[#23483A]/30 hover:bg-[#23483A] hover:text-[#FAF9F3] transition-colors shadow-sm cursor-pointer"
+            title={t('home.storyMode')}
           >
-            <Sparkles className="w-3.5 h-3.5" />
-            <span>{t('home.storyMode')}</span>
+            <Sparkles className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden sm:inline">{t('home.storyMode')}</span>
           </button>
 
           <button
@@ -175,9 +191,201 @@ export const MapControlsOverlay: React.FC<MapControlsOverlayProps> = ({
       </div>
 
       {/* Hover Region Tag */}
-      {hoveredStateName && !selectedState && !selectedStation && !selectedCitizenReport && (
+      {hoveredStateName && !myAreaOpen && !selectedState && !selectedStation && !selectedCitizenReport && !selectedRiskZone && (
         <div className="self-center pointer-events-auto bg-[#FAF9F3]/95 backdrop-blur-md px-4 py-1.5 rounded-full border border-[#C7B89B]/60 text-xs font-heading font-bold text-[#202622] shadow-md">
           {t('controls.regionTag')} <span className="text-[#23483A] font-serif-editorial text-sm font-normal italic">{hoveredStateName}</span>
+        </div>
+      )}
+
+      {/* My Area Real GPS + ML Risk Assessment Card Overlay */}
+      {myAreaOpen && !selectedState && !selectedStation && !selectedCitizenReport && !selectedRiskZone && (
+        <div
+          data-testid="my-area-panel"
+          className="pointer-events-auto bg-[#FAF9F3]/95 backdrop-blur-md border border-[#C7B89B] rounded-2xl p-4 shadow-xl max-w-sm w-full space-y-3 max-h-[60vh] overflow-y-auto"
+        >
+          <div className="flex items-center justify-between pb-2 border-b border-[#E8E6DC]">
+            <div className="flex items-center space-x-2">
+              <Navigation className="w-4 h-4 text-[#23483A]" />
+              <div>
+                <h4 className="text-sm font-heading font-bold text-[#202622] uppercase">
+                  My Area Assessment
+                </h4>
+                <span className="text-[10px] font-mono text-[#536A72] block">
+                  {location && isValidCoordinate(location.latitude, location.longitude) && typeof location.longitude === 'number'
+                    ? `${location.latitude.toFixed(4)}° N, ${location.longitude.toFixed(4)}° E • ${location.source === 'gps' ? `GPS (±${Math.round(location.accuracy ?? 0)}m)` : 'IP Fallback'}`
+                    : 'Acquiring position...'}
+                </span>
+              </div>
+            </div>
+            {onCloseMyArea && (
+              <button
+                type="button"
+                onClick={onCloseMyArea}
+                className="text-[#536A72] hover:text-[#202622] p-1 cursor-pointer"
+                aria-label="Close My Area panel"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+
+          {isMyAreaLoading ? (
+            <div className="py-5 flex flex-col items-center justify-center space-y-2 text-center">
+              <Loader2 className="w-6 h-6 text-[#23483A] animate-spin" />
+              <p className="text-xs font-mono text-[#202622] font-bold">
+                Acquiring coordinates &amp; querying ML coverage...
+              </p>
+            </div>
+          ) : location?.status === 'PERMISSION_DENIED' ? (
+            <div className="p-3 rounded-xl bg-[#8E2F2B]/10 border border-[#8E2F2B]/40 text-xs font-mono space-y-2">
+              <div className="flex items-center space-x-1.5 font-bold text-[#8E2F2B]">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>Location Permission Denied</span>
+              </div>
+              <p className="text-[11px] text-[#202622] leading-relaxed">
+                {location.errorMessage || 'Enable location permission in your browser settings, or tap any Northeast India state/station on the map.'}
+              </p>
+              {onRetryMyArea && (
+                <button
+                  type="button"
+                  onClick={onRetryMyArea}
+                  className="px-3 py-1.5 rounded-lg bg-[#23483A] text-[#FAF9F3] text-[11px] font-bold hover:bg-[#1b382d] cursor-pointer inline-flex items-center space-x-1"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>Retry Location</span>
+                </button>
+              )}
+            </div>
+          ) : location?.status === 'LOCATION_UNAVAILABLE' || myAreaError ? (
+            <div className="p-3 rounded-xl bg-[#8E2F2B]/10 border border-[#8E2F2B]/40 text-xs font-mono space-y-2">
+              <div className="flex items-center space-x-1.5 font-bold text-[#8E2F2B]">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>{location?.status === 'LOCATION_UNAVAILABLE' ? 'Location Unavailable' : 'Assessment Error'}</span>
+              </div>
+              <p className="text-[11px] text-[#202622] leading-relaxed">
+                {myAreaError || location?.errorMessage || 'Unable to acquire device coordinates or reach assessment service.'}
+              </p>
+              {onRetryMyArea && (
+                <button
+                  type="button"
+                  onClick={onRetryMyArea}
+                  className="px-3 py-1.5 rounded-lg bg-[#23483A] text-[#FAF9F3] text-[11px] font-bold hover:bg-[#1b382d] cursor-pointer inline-flex items-center space-x-1"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>Retry</span>
+                </button>
+              )}
+            </div>
+          ) : myAreaCoverage && !myAreaCoverage.in_coverage ? (
+            <div className="p-3 rounded-xl bg-[#D88A32]/15 border border-[#D88A32]/50 text-xs font-mono space-y-2">
+              <div className="flex items-center space-x-1.5 font-bold text-[#7A4915]">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>Outside Supported Coverage</span>
+              </div>
+              <p className="text-[11px] text-[#202622] leading-relaxed">
+                {myAreaCoverage.message}
+              </p>
+              <p className="text-[10px] text-[#536A72]">
+                Active ML domain: <strong>{myAreaCoverage.coverage_region}</strong> (21.5°N–29.6°N, 87.9°E–97.6°E).
+              </p>
+              <button
+                type="button"
+                onClick={onResetView}
+                className="px-3 py-1.5 rounded-lg bg-[#23483A] text-[#FAF9F3] text-[11px] font-bold hover:bg-[#1b382d] cursor-pointer"
+              >
+                Return to Northeast India Map
+              </button>
+            </div>
+          ) : myAreaCoverage?.prediction ? (
+            (() => {
+              const pred = myAreaCoverage.prediction;
+              const lvl = classifyRiskLevel(pred.risk_score);
+              const badgeStyle =
+                lvl === 'HIGH'
+                  ? 'bg-[#C6533C]/15 text-[#8E2F2B] border-[#C6533C]/40'
+                  : lvl === 'MEDIUM'
+                  ? 'bg-[#D88A32]/15 text-[#7A4915] border-[#D88A32]/40'
+                  : 'bg-[#23483A]/15 text-[#23483A] border-[#23483A]/40';
+              return (
+                <div className="space-y-2.5 text-xs font-mono">
+                  <div className="grid grid-cols-3 gap-2 text-center">
+                    <div className="p-2 rounded-xl bg-[#F4F1E8] border border-[#C7B89B]/40">
+                      <span className="text-[10px] text-[#536A72] block">Risk Score</span>
+                      <strong className="text-[#202622] text-xs">{(pred.risk_score * 100).toFixed(1)}%</strong>
+                    </div>
+                    <div className="p-2 rounded-xl bg-[#F4F1E8] border border-[#C7B89B]/40">
+                      <span className="text-[10px] text-[#536A72] block">Category</span>
+                      <span className={`inline-block mt-0.5 px-1.5 py-0.2 rounded border text-[10px] font-bold ${badgeStyle}`}>
+                        {lvl}
+                      </span>
+                    </div>
+                    <div className="p-2 rounded-xl bg-[#F4F1E8] border border-[#C7B89B]/40">
+                      <span className="text-[10px] text-[#536A72] block">Status</span>
+                      <strong className="text-[#23483A] text-[10px] uppercase">{pred.data_status}</strong>
+                    </div>
+                  </div>
+
+                  <div className="p-2.5 rounded-xl bg-[#F4F1E8] border border-[#C7B89B]/40 text-[11px] text-[#536A72] space-y-1">
+                    <div>Model: <strong className="text-[#202622]">{pred.model_version || 'xgboost_landslide_24h_200trees'}</strong></div>
+                    <div>Confidence: <strong className="text-[#202622]">{(pred.confidence * 100).toFixed(1)}%</strong> • Threshold: <strong className="text-[#202622]">{pred.threshold ?? 0.87}</strong></div>
+                    {pred.input_source && (
+                      <div>Source: <strong className="text-[#202622]">{pred.input_source}</strong></div>
+                    )}
+                    {pred.prediction_time && (
+                      <div>Assessed: <strong className="text-[#202622]">{new Date(pred.prediction_time).toLocaleTimeString()}</strong></div>
+                    )}
+                    {myAreaCoverage.environmental_inputs?.rainfall_24h !== undefined && (
+                      <div>
+                        24h Rain: <strong className="text-[#202622]">{myAreaCoverage.environmental_inputs.rainfall_24h} mm</strong>
+                        {myAreaCoverage.environmental_inputs.elevation_mean_m !== undefined && (
+                          <> • Elev: <strong className="text-[#202622]">{myAreaCoverage.environmental_inputs.elevation_mean_m} m</strong></>
+                        )}
+                      </div>
+                    )}
+                    <div>
+                      Drivers: <strong className="text-[#202622]">{pred.drivers.slice(0, 3).join(', ')}</strong>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center space-x-2">
+                    <button
+                      type="button"
+                      onClick={onOpenWhyRisk}
+                      className="flex-1 py-2 px-3 rounded-xl bg-[#23483A] text-[#FAF9F3] text-xs font-heading font-bold hover:bg-[#1b382d] cursor-pointer flex items-center justify-center space-x-1.5"
+                    >
+                      <HelpCircle className="w-3.5 h-3.5" />
+                      <span>Why This Risk?</span>
+                    </button>
+                    {onRetryMyArea && (
+                      <button
+                        type="button"
+                        onClick={onRetryMyArea}
+                        className="p-2 rounded-xl bg-[#F4F1E8] border border-[#C7B89B] text-[#202622] hover:bg-[#E8E6DC] cursor-pointer"
+                        title="Refresh My Area assessment"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })()
+          ) : myAreaCoverage ? (
+            <div className="p-3 rounded-xl bg-[#F4F1E8] border border-[#C7B89B] text-xs font-mono space-y-2">
+              <div className="font-bold text-[#202622]">ML Telemetry Unavailable</div>
+              <p className="text-[11px] text-[#536A72] leading-relaxed">{myAreaCoverage.message}</p>
+              {onRetryMyArea && (
+                <button
+                  type="button"
+                  onClick={onRetryMyArea}
+                  className="px-3 py-1.5 rounded-lg bg-[#23483A] text-[#FAF9F3] text-[11px] font-bold hover:bg-[#1b382d] cursor-pointer inline-flex items-center space-x-1"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>Retry</span>
+                </button>
+              )}
+            </div>
+          ) : null}
         </div>
       )}
 
@@ -369,14 +577,14 @@ export const MapControlsOverlay: React.FC<MapControlsOverlayProps> = ({
       )}
 
       {/* Bottom Floating Interactive Toolbar & Risk Forecast Timeline */}
-      <div className="pointer-events-auto space-y-3">
+      <div className="pointer-events-auto space-y-2.5 pb-14 lg:pb-0">
         {/* Floating Action Pills Bar */}
         <div className="flex flex-wrap items-center justify-center gap-2 max-w-2xl mx-auto">
           <button
             onClick={onMyAreaClick}
-            className="flex items-center space-x-1.5 px-3.5 py-2 rounded-xl text-xs font-heading font-bold bg-[#FAF9F3]/95 backdrop-blur-md text-[#202622] border border-[#C7B89B] hover:bg-[#23483A] hover:text-[#FAF9F3] transition-all shadow-sm cursor-pointer"
+            className="group flex items-center space-x-1.5 px-3.5 py-2 rounded-xl text-xs font-heading font-bold bg-[#FAF9F3]/95 backdrop-blur-md text-[#202622] border border-[#C7B89B] hover:bg-[#23483A] hover:text-[#FAF9F3] transition-all shadow-sm cursor-pointer"
           >
-            <Navigation className="w-3.5 h-3.5 text-[#23483A]" />
+            <Navigation className="w-3.5 h-3.5 text-[#23483A] group-hover:text-[#FAF9F3] transition-colors" />
             <span>{t('home.myArea')}</span>
           </button>
 
@@ -472,7 +680,7 @@ export const MapControlsOverlay: React.FC<MapControlsOverlayProps> = ({
               SCENARIO / NOT LIVE FORECAST
             </span>
           </div>
-          <div className="flex items-center space-x-3 shrink-0">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="flex items-center space-x-1">
               <span className="text-[#536A72] font-medium">{t('controls.now')}</span>
               <strong className="px-2 py-0.5 rounded-md bg-[#23483A]/15 text-[#23483A] font-bold text-xs border border-[#23483A]/30">

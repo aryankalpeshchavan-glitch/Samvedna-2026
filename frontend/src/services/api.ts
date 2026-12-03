@@ -54,9 +54,24 @@ export function notifyAuthChange() {
   }
 }
 
+function hasWorkingLocalStorage(): boolean {
+  if (typeof localStorage === 'undefined' || typeof localStorage.getItem !== 'function' || typeof localStorage.setItem !== 'function') {
+    return false
+  }
+  try {
+    const k = '__samvedna_ls_check__'
+    localStorage.setItem(k, '1')
+    const ok = localStorage.getItem(k) === '1'
+    localStorage.removeItem(k)
+    return ok
+  } catch {
+    return false
+  }
+}
+
 export function setAuthToken(token: string | null) {
   authToken = token
-  if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
+  if (hasWorkingLocalStorage()) {
     if (token) localStorage.setItem('crisiscore_token', token)
     else {
       localStorage.removeItem('crisiscore_token')
@@ -66,64 +81,35 @@ export function setAuthToken(token: string | null) {
 }
 
 export function getAuthToken(): string | null {
-  if (typeof localStorage !== 'undefined') {
+  if (hasWorkingLocalStorage()) {
     authToken = localStorage.getItem('crisiscore_token')
   }
-  if (authToken && isTokenExpired(authToken)) {
-    logout()
-    return null
+  if (authToken) {
+    const payload = decodeTokenPayload(authToken)
+    if (payload && typeof payload.exp === 'number' && payload.exp * 1000 < Date.now() + 5000) {
+      logout()
+      return null
+    }
   }
   return authToken
 }
 
-export function getAuthInfo(): AuthInfo {
-  if (typeof localStorage !== 'undefined') {
-    authToken = localStorage.getItem('crisiscore_token')
-  }
-  if (!authToken) {
-    return { status: 'unauthenticated', role: null, token: null }
-  }
-  if (isTokenExpired(authToken)) {
-    logout()
-    return { status: 'unauthenticated', role: null, token: null }
-  }
-  const payload = decodeTokenPayload(authToken)
-  const role = payload?.role || null
-  if (role === 'officer' || role === 'admin') {
-    return { status: 'authenticated', role, token: authToken }
-  }
-  if (role === 'citizen') {
-    return { status: 'authenticated', role: 'citizen', token: authToken }
-  }
-  return { status: 'authenticated', role: role || 'citizen', token: authToken }
+export function isAuthenticated(): boolean {
+  return getAuthInfo().status === 'authenticated'
 }
 
-export async function ensureAuthToken(): Promise<string | null> {
-  const current = getAuthToken()
-  if (current && !isTokenExpired(current)) {
-    return current
+export function getAuthInfo(): AuthInfo {
+  const token = getAuthToken()
+  if (!token) {
+    return { status: 'unauthenticated', role: null, token: null }
   }
-  try {
-    const res = await fetch(apiUrl('/auth/login'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ phone: '9999000002', password: 'CitizenPass123' }),
-    })
-    if (res.ok) {
-      const data = await res.json()
-      if (data?.access_token) {
-        setAuthToken(data.access_token)
-        if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
-          localStorage.setItem('crisiscore_user_role', data.role || 'citizen')
-        }
-        notifyAuthChange()
-        return data.access_token
-      }
-    }
-  } catch (err) {
-    console.warn('[API] Guest citizen auto-auth failed:', err)
+  const payload = decodeTokenPayload(token)
+  const storedRole = hasWorkingLocalStorage() ? localStorage.getItem('crisiscore_user_role') : null
+  const role = payload?.role || storedRole || null
+  if (!role) {
+    return { status: 'unauthenticated', role: null, token: null }
   }
-  return null
+  return { status: 'authenticated', role, token }
 }
 
 export function getUserRole(): string | null {
@@ -138,38 +124,67 @@ export function isOperationsUser(): boolean {
   return isOperationsRole(getUserRole())
 }
 
+export function isOfficerRole(): boolean {
+  return isOperationsUser()
+}
+
 export interface RequestOptions extends RequestInit {
   retries?: number
   retryDelayMs?: number
   skipAuth?: boolean
+  timeoutMs?: number
 }
 
 async function request(path: string, opts: RequestOptions = {}) {
-  const { retries = 0, retryDelayMs = 800, skipAuth = false, ...fetchOpts } = opts
+  const {
+    retries = 0,
+    retryDelayMs = 800,
+    skipAuth = false,
+    timeoutMs = 12000,
+    signal: externalSignal,
+    ...fetchOpts
+  } = opts
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    ...(fetchOpts.headers as Record<string, string> || {}),
+    ...((fetchOpts.headers as Record<string, string>) || {}),
   }
 
   if (!skipAuth) {
-    let token = getAuthToken()
-    if (!token && !path.startsWith('/auth/')) {
-      token = await ensureAuthToken()
+    const token = getAuthToken()
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`
     }
-    if (token) headers['Authorization'] = `Bearer ${token}`
   }
 
   let attempt = 0
   while (true) {
+    if (externalSignal?.aborted) {
+      throw new DOMException('Request aborted', 'AbortError')
+    }
+
+    const controller = new AbortController()
+    const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null
+    const onExternalAbort = () => controller.abort()
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true })
+
     try {
-      const res = await fetch(apiUrl(path), { ...fetchOpts, headers })
+      const res = await fetch(apiUrl(path), { ...fetchOpts, headers, signal: controller.signal })
       if (!res.ok) {
         if (res.status === 401) {
-          // Explicitly clear session on 401; never retry 401 indefinitely
-          logout()
-          const txt = await res.text().catch(() => '')
-          const err = new Error(`401 Unauthorized: ${txt}`)
+          if (!skipAuth && getAuthToken()) {
+            logout()
+          }
+          const rawTxt = await res.text().catch(() => '')
+          let detail = rawTxt
+          try {
+            const parsed = JSON.parse(rawTxt)
+            detail = parsed?.detail || rawTxt
+          } catch {
+            // keep rawTxt
+          }
+          const err = new Error(detail ? `${res.status} Unauthorized: ${detail}` : '401 Unauthorized')
           ;(err as any).status = 401
+          ;(err as any).code = res.headers?.get?.('X-Error-Code') || 'UNAUTHORIZED'
           throw err
         }
 
@@ -180,15 +195,34 @@ async function request(path: string, opts: RequestOptions = {}) {
           continue
         }
 
-        const txt = await res.text().catch(() => '')
-        const err = new Error(`${res.status} ${txt}`)
+        const rawTxt = await res.text().catch(() => '')
+        let detail = rawTxt
+        try {
+          const parsed = JSON.parse(rawTxt)
+          detail = parsed?.detail || rawTxt
+        } catch {
+          // keep rawTxt
+        }
+        const err = new Error(detail ? `${res.status}: ${detail}` : `HTTP ${res.status}`)
         ;(err as any).status = res.status
+        ;(err as any).code = res.headers?.get?.('X-Error-Code') || undefined
         throw err
       }
       return res.json().catch(() => ({}))
     } catch (err: any) {
-      // Never retry 401
-      if (err?.status === 401 || err?.message?.includes('401')) {
+      if (externalSignal?.aborted || err?.name === 'AbortError') {
+        if (externalSignal?.aborted) {
+          throw err
+        }
+        if (attempt >= retries) {
+          const timeoutErr = new Error('Request timed out. The server may be waking up — please retry.')
+          ;(timeoutErr as any).status = 408
+          ;(timeoutErr as any).code = 'TIMEOUT'
+          throw timeoutErr
+        }
+      }
+
+      if (err?.status && err.status >= 400 && err.status < 500 && err.status !== 408) {
         throw err
       }
 
@@ -199,6 +233,9 @@ async function request(path: string, opts: RequestOptions = {}) {
         continue
       }
       throw err
+    } finally {
+      if (timer) clearTimeout(timer)
+      externalSignal?.removeEventListener('abort', onExternalAbort)
     }
   }
 }
@@ -207,16 +244,33 @@ async function request(path: string, opts: RequestOptions = {}) {
 export async function login(phone: string, password: string): Promise<{ access_token: string; role: string }> {
   const data = await request('/auth/login', {
     method: 'POST',
+    skipAuth: true,
     body: JSON.stringify({ phone, password }),
   })
-  if (data?.access_token) {
-    setAuthToken(data.access_token)
-    if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
-      localStorage.setItem('crisiscore_user_role', data.role || '')
-    }
-    notifyAuthChange()
+  if (!data?.access_token) {
+    throw new Error('Server login response did not include an access token.')
   }
-  return data
+  setAuthToken(data.access_token)
+  const payload = decodeTokenPayload(data.access_token)
+  const verifiedRole = payload?.role || data.role || ''
+  if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
+    localStorage.setItem('crisiscore_user_role', verifiedRole)
+  }
+  notifyAuthChange()
+  return { access_token: data.access_token, role: verifiedRole }
+}
+
+export async function registerUser(payload: {
+  phone: string
+  password: string
+  name: string
+  role?: 'citizen' | 'volunteer'
+}): Promise<{ id: number; phone: string; name: string; role: string }> {
+  return request('/auth/register', {
+    method: 'POST',
+    skipAuth: true,
+    body: JSON.stringify({ ...payload, role: payload.role || 'citizen' }),
+  })
 }
 
 /**
@@ -268,14 +322,15 @@ export async function getIncidents(
   status?: string,
   bbox?: string,
   limit?: number,
-  retries = 2
+  retries = 2,
+  signal?: AbortSignal
 ): Promise<IncidentOut[]> {
   const params = new URLSearchParams()
   if (status) params.set('status', status)
   if (bbox) params.set('bbox', bbox)
   if (limit !== undefined) params.set('limit', String(limit))
   const q = params.toString() ? `?${params.toString()}` : ''
-  return request(`/incidents${q}`, { retries, retryDelayMs: 900 })
+  return request(`/incidents${q}`, { retries, retryDelayMs: 900, signal })
 }
 
 export async function verifyIncident(
@@ -300,21 +355,56 @@ export async function getStatus(incidentId: string): Promise<IncidentStatusRespo
 }
 
 // --- Health ---
-export async function getHealth(retries = 2) {
-  return request('/health', { retries, retryDelayMs: 800, skipAuth: true })
+export async function getHealth(retries = 2, signal?: AbortSignal) {
+  return request('/health', { retries, retryDelayMs: 800, skipAuth: true, signal })
 }
 
 // --- Risk ---
 export async function getRisk(
   bbox?: string,
   horizon: string = '24h',
-  retries = 2
+  retries = 2,
+  signal?: AbortSignal
 ): Promise<RiskZoneOut[]> {
   const params = new URLSearchParams()
   if (bbox) params.set('bbox', bbox)
   if (horizon) params.set('horizon', horizon)
   const q = params.toString() ? `?${params.toString()}` : ''
-  return request(`/risk${q}`, { retries, retryDelayMs: 900 })
+  return request(`/risk${q}`, { retries, retryDelayMs: 900, signal })
+}
+
+export async function predictRisk(
+  payload: import('../types/api').RiskPredictionRequest,
+  signal?: AbortSignal
+): Promise<import('../types/api').RiskPredictionResponse> {
+  return request('/risk', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    signal,
+  })
+}
+
+export async function assessLocationCoverage(
+  lat: number,
+  lng: number,
+  resolveLive = true,
+  signal?: AbortSignal
+): Promise<import('../types/api').RiskCoverageOut> {
+  const params = new URLSearchParams({
+    lat: String(lat),
+    lng: String(lng),
+    resolve_live: String(resolveLive),
+  })
+  return request(`/risk/coverage?${params.toString()}`, {
+    retries: 1,
+    retryDelayMs: 700,
+    signal,
+  })
+}
+
+// --- Notifications / Alerts ---
+export async function getNotifications(signal?: AbortSignal): Promise<import('../types/api').NotificationOut[]> {
+  return request('/notifications', { retries: 1, retryDelayMs: 800, signal })
 }
 
 // --- Intelligence ---

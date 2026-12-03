@@ -40,6 +40,8 @@ export interface LocationData {
   longitude: number | null;
   accuracy?: number | null;
   addressName?: string;
+  source?: 'gps' | 'ip' | 'none';
+  errorMessage?: string;
   status: LocationStatus;
   timestamp?: number;
 }

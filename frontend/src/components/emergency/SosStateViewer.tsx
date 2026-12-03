@@ -63,8 +63,8 @@ export const SosStateViewer: React.FC<SosStateViewerProps> = ({ statusDetail, on
       case 'ERROR':
       default:
         return {
-          title: t('status.stateSending'),
-          desc: statusDetail.errorMessage || t('status.stateSending'),
+          title: 'SOS Dispatch Failed',
+          desc: statusDetail.errorMessage || 'Unable to transmit SOS over current network. Dial 112 or 1070 immediately.',
           icon: <ShieldAlert className="w-8 h-8 text-[#8E2F2B]" />,
           color: 'border-[#8E2F2B] bg-[#8E2F2B]/15',
         };
@@ -72,6 +72,7 @@ export const SosStateViewer: React.FC<SosStateViewerProps> = ({ statusDetail, on
   };
 
   const config = getStateConfig(statusDetail.state);
+  const isLiveTracking = ['SENT', 'VERIFIED', 'ASSIGNED', 'VOLUNTEER_EN_ROUTE', 'HELP_ARRIVED', 'RESOLVED'].includes(statusDetail.state);
 
   return (
     <Card className={`border-2 ${config.color} p-5 my-2 font-sans`}>
@@ -79,7 +80,7 @@ export const SosStateViewer: React.FC<SosStateViewerProps> = ({ statusDetail, on
         <span className="font-mono text-xs font-bold text-[#536A72] uppercase tracking-widest">
           SOS TRACKER &bull; {statusDetail.sosId || 'PENDING'}
         </span>
-        <DataSourceBadge type="synthetic" />
+        <DataSourceBadge type={isLiveTracking ? 'live' : 'synthetic'} />
       </div>
 
       <div className="flex items-start space-x-3.5">

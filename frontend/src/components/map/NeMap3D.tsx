@@ -5,7 +5,6 @@ import { MOCK_SAFE_ROUTE } from '../../data/mockStoryData';
 import { MapLayerMode, MapViewStyle, NeStateInfo, MonitoringPoint } from '../../types/map';
 import { CitizenMapReport, IncidentCategory, SeverityLevel } from '../../types/emergency';
 import { RainCanvasOverlay } from './RainCanvasOverlay';
-import { useTranslation } from '../../i18n/LanguageContext';
 import { Loader2, AlertOctagon, ShieldAlert } from 'lucide-react';
 import { RiskZoneOut, classifyRiskLevel, IncidentOut, AuthStatus } from '../../types/api';
 
@@ -27,12 +26,22 @@ interface NeMap3DProps {
   onRetryIncidents?: () => void;
   showSafeRoute: boolean;
   userLocation: [number, number] | null; // [lng, lat]
+  focusLocation?: { lng: number; lat: number; zoom?: number; seq: number } | null;
+  resetViewSeq?: number;
   onSelectState: (state: NeStateInfo | null) => void;
   onSelectStation: (station: MonitoringPoint | null) => void;
   onSelectCitizenReport: (report: CitizenMapReport | null) => void;
   onSelectRiskZone?: (zone: RiskZoneOut | null) => void;
   onHoverState: (stateName: string | null) => void;
 }
+
+const INTERACTIVE_POINT_LAYERS = [
+  'risk-clusters',
+  'risk-unclustered-point',
+  'incident-clusters',
+  'incident-unclustered-point',
+  'monitoring-points-layer',
+];
 
 function mapIncidentOutToCitizenReport(inc: IncidentOut): CitizenMapReport {
   const catMap: Record<string, IncidentCategory> = {
@@ -97,20 +106,130 @@ function getNeStatesGeoJsonWithLiveRisk(zones: RiskZoneOut[] = []) {
         name: state.name,
         code: state.code,
         riskLevel: computeStateRiskLevel(state, zones),
-        avgRainfall: state.avgRainfall24h,
+        rainfall24h: state.avgRainfall24h,
         soilMoisture: state.avgSoilMoisture,
-        elevationRange: state.elevationRange,
-        heightOffset: state.heightOffset,
       },
       geometry: {
         type: 'Polygon',
-        coordinates: state.polygonCoords,
+        coordinates: [state.polygonCoords],
       },
     })),
   };
 }
 
-// 1. Single Continuous 2D Overhead High-Resolution Satellite Hybrid Map Style (Satellite + Roads + Cities/Towns/Places)
+function getRiskZonesGeoJson(zones: RiskZoneOut[] = []) {
+  return {
+    type: 'FeatureCollection',
+    features: (zones || [])
+      .filter((z) => typeof z.lat === 'number' && typeof z.lng === 'number' && Number.isFinite(z.lat) && Number.isFinite(z.lng))
+      .map((zone) => {
+        const riskLevel = classifyRiskLevel(zone.risk_score);
+        return {
+          type: 'Feature',
+          properties: {
+            id: zone.id,
+            risk_score: zone.risk_score,
+            risk_level: riskLevel,
+            horizon_hours: zone.horizon_hours,
+            data_status: zone.data_status || zone.data_label || 'live',
+            state: zone.state || '',
+            pct_label: `${(zone.risk_score * 100).toFixed(0)}%`,
+          },
+          geometry: {
+            type: 'Point',
+            coordinates: [zone.lng as number, zone.lat as number],
+          },
+        };
+      }),
+  };
+}
+
+function getIncidentsGeoJson(incidents: IncidentOut[] = []) {
+  return {
+    type: 'FeatureCollection',
+    features: (incidents || [])
+      .filter((inc) => typeof inc.lat === 'number' && typeof inc.lng === 'number' && Number.isFinite(inc.lat) && Number.isFinite(inc.lng))
+      .map((inc) => ({
+        type: 'Feature',
+        properties: {
+          id: inc.id,
+          type: inc.type,
+          status: inc.status,
+          severity: inc.severity,
+          data_label: inc.data_label,
+          created_at: inc.created_at,
+        },
+        geometry: {
+          type: 'Point',
+          coordinates: [inc.lng, inc.lat],
+        },
+      })),
+  };
+}
+
+function getMonitoringStationsGeoJson() {
+  return {
+    type: 'FeatureCollection',
+    features: MONITORING_POINTS.map((station) => ({
+      type: 'Feature',
+      properties: {
+        id: station.id,
+        name: station.name,
+        riskLevel: station.riskLevel,
+        rainfall24hMm: station.rainfall24hMm,
+        soilMoisturePct: station.soilMoisturePct,
+        slopeAngleDeg: station.slopeAngleDeg,
+      },
+      geometry: {
+        type: 'Point',
+        coordinates: [station.lng, station.lat],
+      },
+    })),
+  };
+}
+
+function buildTextBadgeImageData(text: string): ImageData | null {
+  if (typeof document === 'undefined') return null;
+  const size = 48;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.clearRect(0, 0, size, size);
+  ctx.fillStyle = '#FAF9F3';
+  ctx.font = 'bold 18px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, size / 2, size / 2 + 1);
+  return ctx.getImageData(0, 0, size, size);
+}
+
+function buildDiamondPinImageData(fillHex: string): ImageData | null {
+  if (typeof document === 'undefined') return null;
+  const size = 36;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.clearRect(0, 0, size, size);
+  ctx.save();
+  ctx.translate(size / 2, size / 2);
+  ctx.rotate(Math.PI / 4);
+  ctx.fillStyle = fillHex;
+  ctx.strokeStyle = '#FAF9F3';
+  ctx.lineWidth = 3;
+  const box = 16;
+  ctx.beginPath();
+  ctx.roundRect(-box / 2, -box / 2, box, box, 3);
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+  return ctx.getImageData(0, 0, size, size);
+}
+
 const SATELLITE_HYBRID_MAP_STYLE: maplibregl.StyleSpecification = {
   version: 8,
   sources: {
@@ -122,7 +241,7 @@ const SATELLITE_HYBRID_MAP_STYLE: maplibregl.StyleSpecification = {
       ],
       tileSize: 256,
       maxzoom: 19,
-      attribution: 'Tiles &copy; Esri &mdash; Source: Esri, Maxar, Earthstar Geographics, USDA, USGS',
+      attribution: 'Tiles &copy; Esri',
     },
     'hybrid-transportation': {
       type: 'raster',
@@ -154,7 +273,6 @@ const SATELLITE_HYBRID_MAP_STYLE: maplibregl.StyleSpecification = {
   ],
 };
 
-// 2. Original CrisisCore Warm Cartographic 3D DEM Terrain Relief Map Style
 const WARM_TERRAIN_MAP_STYLE: maplibregl.StyleSpecification = {
   version: 8,
   sources: {
@@ -185,7 +303,7 @@ const WARM_TERRAIN_MAP_STYLE: maplibregl.StyleSpecification = {
       type: 'hillshade',
       source: 'terrain-dem',
       paint: {
-        'hillshade-exaggeration': 0.75,
+        'hillshade-exaggeration': 0.7,
         'hillshade-shadow-color': '#71856B',
         'hillshade-highlight-color': '#FAF9F3',
         'hillshade-accent-color': '#A87C58',
@@ -194,103 +312,164 @@ const WARM_TERRAIN_MAP_STYLE: maplibregl.StyleSpecification = {
   ],
   terrain: {
     source: 'terrain-dem',
-    exaggeration: 2.5,
+    exaggeration: 2.2,
   },
 };
 
-function setupMapSourcesAndLayers(map: maplibregl.Map, styleMode: MapViewStyle, showSafeRoute: boolean, riskZones: RiskZoneOut[] = []) {
+function ensureIncidentIcons(map: maplibregl.Map) {
+  const palette: Record<string, string> = {
+    'incident-pin-verified': '#23483A',
+    'incident-pin-assigned': '#1F4E5B',
+    'incident-pin-resolved': '#2E6F40',
+    'incident-pin-rejected': '#536A72',
+    'incident-pin-reported': '#8E2F2B',
+  };
+  Object.entries(palette).forEach(([id, hex]) => {
+    if (!map.hasImage(id)) {
+      const img = buildDiamondPinImageData(hex);
+      if (img) map.addImage(id, img);
+    }
+  });
+}
+
+function setupMapSourcesAndLayers(
+  map: maplibregl.Map,
+  styleType: MapViewStyle,
+  showSafeRoute: boolean,
+  layerMode: MapLayerMode,
+  riskZones: RiskZoneOut[] = [],
+  incidents: IncidentOut[] = []
+) {
+  ensureIncidentIcons(map);
+
   if (!map.getSource('ne-states-source')) {
     map.addSource('ne-states-source', {
       type: 'geojson',
       /* eslint-disable-next-line @typescript-eslint/no-explicit-any */
       data: getNeStatesGeoJsonWithLiveRisk(riskZones) as any,
-      generateId: true,
+      promoteId: 'id',
     });
   }
 
   if (!map.getSource('safe-route-source')) {
     map.addSource('safe-route-source', {
       type: 'geojson',
-      data: {
-        type: 'Feature',
-        properties: {},
-        geometry: {
-          type: 'LineString',
-          coordinates: MOCK_SAFE_ROUTE.safePathCoords,
-        },
-      },
+      /* eslint-disable-next-line @typescript-eslint/no-explicit-any */
+      data: MOCK_SAFE_ROUTE as any,
     });
   }
 
-  if (styleMode === 'satellite') {
-    if (map.getTerrain()) map.setTerrain(null);
+  if (!map.getSource('risk-zones-source')) {
+    map.addSource('risk-zones-source', {
+      type: 'geojson',
+      /* eslint-disable-next-line @typescript-eslint/no-explicit-any */
+      data: getRiskZonesGeoJson(riskZones) as any,
+      cluster: true,
+      clusterMaxZoom: 12,
+      clusterRadius: 48,
+    });
+  }
 
-    // Layer 1: Subtle Translucent 2D Risk Area Polygon Fill Overlay (15% - 28% opacity)
-    if (!map.getLayer('ne-states-fill')) {
+  if (!map.getSource('incidents-source')) {
+    map.addSource('incidents-source', {
+      type: 'geojson',
+      /* eslint-disable-next-line @typescript-eslint/no-explicit-any */
+      data: getIncidentsGeoJson(incidents) as any,
+      cluster: true,
+      clusterMaxZoom: 12,
+      clusterRadius: 44,
+    });
+  }
+
+  if (!map.getSource('monitoring-stations-source')) {
+    map.addSource('monitoring-stations-source', {
+      type: 'geojson',
+      /* eslint-disable-next-line @typescript-eslint/no-explicit-any */
+      data: getMonitoringStationsGeoJson() as any,
+    });
+  }
+
+  // Layer 1: State polygons (subtle fills so base map and point layers remain crisp)
+  if (!map.getLayer('ne-states-fill')) {
+    const fillPaint: maplibregl.FillLayerSpecification['paint'] =
+      layerMode === 'rainfall'
+        ? {
+            'fill-color': '#536A72',
+            'fill-opacity': [
+              'case',
+              ['boolean', ['feature-state', 'hover'], false],
+              0.3,
+              0.16,
+            ],
+          }
+        : {
+            'fill-color': [
+              'case',
+              ['boolean', ['feature-state', 'hover'], false],
+              '#23483A',
+              ['==', ['get', 'riskLevel'], 'HIGH'], '#C6533C',
+              ['==', ['get', 'riskLevel'], 'MEDIUM'], '#D88A32',
+              '#23483A',
+            ],
+            'fill-opacity': [
+              'case',
+              ['boolean', ['feature-state', 'hover'], false],
+              styleType === 'terrain' ? 0.34 : 0.24,
+              styleType === 'terrain' ? 0.16 : 0.1,
+            ],
+          };
+
+    if (styleType === 'terrain' && map.getLayer('hills')) {
+      map.addLayer(
+        {
+          id: 'ne-states-fill',
+          type: 'fill',
+          source: 'ne-states-source',
+          paint: fillPaint,
+        },
+        'hills'
+      );
+    } else {
       map.addLayer({
         id: 'ne-states-fill',
         type: 'fill',
         source: 'ne-states-source',
-        paint: {
-          'fill-color': [
-            'case',
-            ['boolean', ['feature-state', 'hover'], false],
-            '#23483A',
-            ['==', ['get', 'riskLevel'], 'CRITICAL'], '#8E2F2B',
-            ['==', ['get', 'riskLevel'], 'HIGH'], '#C6533C',
-            ['==', ['get', 'riskLevel'], 'WATCH'], '#D88A32',
-            '#23483A',
-          ],
-          'fill-opacity': [
-            'case',
-            ['boolean', ['feature-state', 'hover'], false],
-            0.28,
-            0.15,
-          ],
-        },
+        paint: fillPaint,
       });
     }
+  }
 
-    // Layer 2: Thin Clean 2D Risk Boundary Lines
-    if (!map.getLayer('ne-states-line')) {
-      map.addLayer({
-        id: 'ne-states-line',
-        type: 'line',
-        source: 'ne-states-source',
-        paint: {
-          'line-color': [
-            'case',
-            ['==', ['get', 'riskLevel'], 'CRITICAL'], '#FF5252',
-            ['==', ['get', 'riskLevel'], 'HIGH'], '#FF7A59',
-            ['==', ['get', 'riskLevel'], 'WATCH'], '#FFC107',
-            '#66BB6A',
-          ],
-          'line-width': 1.2,
-          'line-opacity': 0.60,
-        },
-      });
-    }
+  // Layer 2: Crisp State Boundary Outlines
+  if (!map.getLayer('ne-states-line')) {
+    map.addLayer({
+      id: 'ne-states-line',
+      type: 'line',
+      source: 'ne-states-source',
+      paint: {
+        'line-color':
+          styleType === 'satellite'
+            ? [
+                'case',
+                ['==', ['get', 'riskLevel'], 'HIGH'], '#FF8A65',
+                ['==', ['get', 'riskLevel'], 'MEDIUM'], '#FFD54F',
+                '#A5D6A7',
+              ]
+            : '#202622',
+        'line-width': styleType === 'satellite' ? 1.5 : 1.7,
+        'line-opacity': 0.85,
+      },
+    });
+  }
 
-    // Layer 3: Safe Route Line Layer (Green Evacuation Corridor)
-    if (!map.getLayer('safe-route-line')) {
-      map.addLayer({
-        id: 'safe-route-line',
-        type: 'line',
-        source: 'safe-route-source',
-        layout: {
-          'line-join': 'round',
-          'line-cap': 'round',
-        },
-        paint: {
-          'line-color': '#00FF66',
-          'line-width': 4.5,
-          'line-dasharray': [2, 1],
-          'line-opacity': showSafeRoute ? 0.95 : 0,
-        },
-      });
-    }
+  // Optional 3D Terrain DEM setup
+  if (styleType === 'terrain' && map.getSource('terrain-dem')) {
+    map.setTerrain({
+      source: 'terrain-dem',
+      exaggeration: 2.2,
+    });
+  }
 
-    // Layer 4: Hybrid Roads & Transportation Network Overlay
+  if (styleType === 'satellite') {
     if (!map.getLayer('hybrid-transportation-layer') && map.getSource('hybrid-transportation')) {
       map.addLayer({
         id: 'hybrid-transportation-layer',
@@ -298,13 +477,9 @@ function setupMapSourcesAndLayers(map: maplibregl.Map, styleMode: MapViewStyle, 
         source: 'hybrid-transportation',
         minzoom: 0,
         maxzoom: 22,
-        paint: {
-          'raster-opacity': 0.85,
-        },
+        paint: { 'raster-opacity': 0.82 },
       });
     }
-
-    // Layer 5: Hybrid Place Names, City/Town Labels & State Boundaries Overlay
     if (!map.getLayer('hybrid-labels-layer') && map.getSource('hybrid-labels')) {
       map.addLayer({
         id: 'hybrid-labels-layer',
@@ -312,122 +487,169 @@ function setupMapSourcesAndLayers(map: maplibregl.Map, styleMode: MapViewStyle, 
         source: 'hybrid-labels',
         minzoom: 0,
         maxzoom: 22,
-        paint: {
-          'raster-opacity': 0.95,
-        },
+        paint: { 'raster-opacity': 0.9 },
       });
     }
-  } else {
-    // Terrain 3D DEM Relief Setup
-    map.setTerrain({
-      source: 'terrain-dem',
-      exaggeration: 2.5,
+  }
+
+  // Safe Evacuation Route Overlay
+  if (!map.getLayer('safe-route-line')) {
+    map.addLayer({
+      id: 'safe-route-line',
+      type: 'line',
+      source: 'safe-route-source',
+      layout: { 'line-join': 'round', 'line-cap': 'round' },
+      paint: {
+        'line-color': styleType === 'satellite' ? '#00FF66' : '#23483A',
+        'line-width': 4,
+        'line-dasharray': [2, 1],
+        'line-opacity': showSafeRoute ? 0.95 : 0,
+      },
     });
+  }
 
-    if (!map.getLayer('ne-states-fill')) {
-      map.addLayer(
-        {
-          id: 'ne-states-fill',
-          type: 'fill',
-          source: 'ne-states-source',
-          paint: {
-            'fill-color': [
-              'case',
-              ['boolean', ['feature-state', 'hover'], false],
-              '#23483A',
-              ['==', ['get', 'riskLevel'], 'CRITICAL'], '#5C1D1A',
-              ['==', ['get', 'riskLevel'], 'HIGH'], '#8A3525',
-              ['==', ['get', 'riskLevel'], 'WATCH'], '#965C22',
-              '#183328',
-            ],
-            'fill-opacity': [
-              'case',
-              ['boolean', ['feature-state', 'hover'], false],
-              0.45,
-              0.25,
-            ],
-          },
-        },
-        'hills'
-      );
-    }
+  // Reference Monitoring Stations (subtle teal rings rendered cleanly above state polygons)
+  if (!map.getLayer('monitoring-points-layer')) {
+    map.addLayer({
+      id: 'monitoring-points-layer',
+      type: 'circle',
+      source: 'monitoring-stations-source',
+      paint: {
+        'circle-radius': ['interpolate', ['linear'], ['zoom'], 5, 5, 10, 8],
+        'circle-color': [
+          'case',
+          ['==', ['get', 'riskLevel'], 'HIGH'], '#B85D3B',
+          ['==', ['get', 'riskLevel'], 'WATCH'], '#C98A2E',
+          '#1F4E5B',
+        ],
+        'circle-stroke-color': '#FAF9F3',
+        'circle-stroke-width': 2,
+        'circle-opacity': 0.92,
+      },
+    });
+  }
 
-    if (!map.getLayer('ne-states-extrusion')) {
-      map.addLayer({
-        id: 'ne-states-extrusion',
-        type: 'fill-extrusion',
-        source: 'ne-states-source',
-        paint: {
-          'fill-extrusion-color': [
-            'case',
-            ['boolean', ['feature-state', 'hover'], false],
-            '#23483A',
-            ['==', ['get', 'riskLevel'], 'CRITICAL'], '#8E2F2B',
-            ['==', ['get', 'riskLevel'], 'HIGH'], '#C6533C',
-            ['==', ['get', 'riskLevel'], 'WATCH'], '#D88A32',
-            '#23483A',
-          ],
-          'fill-extrusion-height': [
-            'case',
-            ['==', ['get', 'riskLevel'], 'CRITICAL'], 35000,
-            ['==', ['get', 'riskLevel'], 'HIGH'], 24000,
-            ['==', ['get', 'riskLevel'], 'WATCH'], 15000,
-            8000,
-          ],
-          'fill-extrusion-base': 0,
-          'fill-extrusion-opacity': [
-            'case',
-            ['boolean', ['feature-state', 'hover'], false],
-            0.68,
-            0.45,
-          ],
-          'fill-extrusion-vertical-gradient': true,
-        },
-      });
-    }
+  // Clustered ML Risk Zones
+  if (!map.getLayer('risk-clusters')) {
+    map.addLayer({
+      id: 'risk-clusters',
+      type: 'circle',
+      source: 'risk-zones-source',
+      filter: ['has', 'point_count'],
+      paint: {
+        'circle-color': [
+          'step',
+          ['get', 'point_count'],
+          '#D88A32',
+          8, '#C6533C',
+          20, '#8E2F2B',
+        ],
+        'circle-radius': ['step', ['get', 'point_count'], 15, 8, 19, 20, 23],
+        'circle-stroke-width': 2.5,
+        'circle-stroke-color': '#FAF9F3',
+        'circle-opacity': 0.94,
+      },
+    });
+  }
 
-    if (!map.getLayer('ne-states-line')) {
-      map.addLayer({
-        id: 'ne-states-line',
-        type: 'line',
-        source: 'ne-states-source',
-        paint: {
-          'line-color': '#101412',
-          'line-width': 1.6,
-          'line-dasharray': [4, 2],
-          'line-opacity': 0.85,
-        },
-      });
-    }
+  if (!map.getLayer('risk-cluster-count')) {
+    map.addLayer({
+      id: 'risk-cluster-count',
+      type: 'symbol',
+      source: 'risk-zones-source',
+      filter: ['has', 'point_count'],
+      layout: {
+        'icon-image': ['concat', 'cluster-badge-', ['get', 'point_count_abbreviated']],
+        'icon-size': 0.72,
+        'icon-allow-overlap': true,
+        'icon-ignore-placement': true,
+      },
+    });
+  }
 
-    if (!map.getLayer('safe-route-line')) {
-      map.addLayer({
-        id: 'safe-route-line',
-        type: 'line',
-        source: 'safe-route-source',
-        layout: {
-          'line-join': 'round',
-          'line-cap': 'round',
-        },
-        paint: {
-          'line-color': '#23483A',
-          'line-width': 4,
-          'line-dasharray': [2, 1],
-          'line-opacity': showSafeRoute ? 0.95 : 0,
-        },
-      });
-    }
+  if (!map.getLayer('risk-unclustered-point')) {
+    map.addLayer({
+      id: 'risk-unclustered-point',
+      type: 'circle',
+      source: 'risk-zones-source',
+      filter: ['!', ['has', 'point_count']],
+      paint: {
+        'circle-radius': ['interpolate', ['linear'], ['zoom'], 5, 6.5, 10, 9.5],
+        'circle-color': [
+          'case',
+          ['==', ['get', 'risk_level'], 'HIGH'], '#C6533C',
+          ['==', ['get', 'risk_level'], 'MEDIUM'], '#D88A32',
+          '#23483A',
+        ],
+        'circle-stroke-width': 2,
+        'circle-stroke-color': '#FAF9F3',
+        'circle-opacity': 0.95,
+      },
+    });
+  }
+
+  // Clustered Incidents (Distinct diamond markers + crimson-slate clusters)
+  if (!map.getLayer('incident-clusters')) {
+    map.addLayer({
+      id: 'incident-clusters',
+      type: 'circle',
+      source: 'incidents-source',
+      filter: ['has', 'point_count'],
+      paint: {
+        'circle-color': '#8E2F2B',
+        'circle-radius': ['step', ['get', 'point_count'], 14, 10, 18],
+        'circle-stroke-width': 2.5,
+        'circle-stroke-color': '#F4F1E8',
+        'circle-opacity': 0.95,
+      },
+    });
+  }
+
+  if (!map.getLayer('incident-cluster-count')) {
+    map.addLayer({
+      id: 'incident-cluster-count',
+      type: 'symbol',
+      source: 'incidents-source',
+      filter: ['has', 'point_count'],
+      layout: {
+        'icon-image': ['concat', 'cluster-badge-', ['get', 'point_count_abbreviated']],
+        'icon-size': 0.68,
+        'icon-allow-overlap': true,
+        'icon-ignore-placement': true,
+      },
+    });
+  }
+
+  if (!map.getLayer('incident-unclustered-point')) {
+    map.addLayer({
+      id: 'incident-unclustered-point',
+      type: 'symbol',
+      source: 'incidents-source',
+      filter: ['!', ['has', 'point_count']],
+      layout: {
+        'icon-image': [
+          'match',
+          ['get', 'status'],
+          'verified', 'incident-pin-verified',
+          'assigned', 'incident-pin-assigned',
+          'resolved', 'incident-pin-resolved',
+          'rejected', 'incident-pin-rejected',
+          'incident-pin-reported',
+        ],
+        'icon-size': ['interpolate', ['linear'], ['zoom'], 5, 0.72, 10, 0.95],
+        'icon-allow-overlap': true,
+      },
+    });
   }
 }
 
 export const NeMap3D: React.FC<NeMap3DProps> = ({
+  authStatus,
   mapViewStyle = 'satellite',
   layerMode,
   selectedState,
   selectedStation,
-  selectedCitizenReport: _selectedCitizenReport,
   selectedRiskZone,
-  authStatus = 'bootstrapping',
   riskZones = [],
   isRiskLoading = false,
   riskError = null,
@@ -438,221 +660,320 @@ export const NeMap3D: React.FC<NeMap3DProps> = ({
   onRetryIncidents,
   showSafeRoute,
   userLocation,
+  focusLocation,
+  resetViewSeq = 0,
   onSelectState,
   onSelectStation,
   onSelectCitizenReport,
   onSelectRiskZone,
   onHoverState,
 }) => {
-  const { t, language } = useTranslation();
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
-  const stationMarkersRef = useRef<maplibregl.Marker[]>([]);
-  const citizenMarkersRef = useRef<maplibregl.Marker[]>([]);
-  const riskMarkersRef = useRef<maplibregl.Marker[]>([]);
+  const popupRef = useRef<maplibregl.Popup | null>(null);
   const userMarkerRef = useRef<maplibregl.Marker | null>(null);
   const hoveredIdRef = useRef<string | number | null>(null);
   const [isMapLoading, setIsMapLoading] = useState(true);
+  const [mapInitError, setMapInitError] = useState<string | null>(null);
+  const [tileWarning, setTileWarning] = useState(false);
 
-  // Maintain stable callback refs to avoid destroying & recreating the map on every parent render
-  const onHoverStateRef = useRef(onHoverState);
+  const currentAppliedStyleRef = useRef<MapViewStyle>(mapViewStyle);
+  const mapViewStyleRef = useRef<MapViewStyle>(mapViewStyle);
+  const layerModeRef = useRef<MapLayerMode>(layerMode);
+  const showSafeRouteRef = useRef<boolean>(showSafeRoute);
+  const riskZonesRef = useRef<RiskZoneOut[]>(riskZones);
+  const incidentsRef = useRef<IncidentOut[]>(incidents);
+
   const onSelectStateRef = useRef(onSelectState);
   const onSelectStationRef = useRef(onSelectStation);
   const onSelectCitizenReportRef = useRef(onSelectCitizenReport);
   const onSelectRiskZoneRef = useRef(onSelectRiskZone);
-  const riskZonesRef = useRef(riskZones);
-  const currentAppliedStyleRef = useRef<MapViewStyle>(mapViewStyle);
+  const onHoverStateRef = useRef(onHoverState);
 
   useEffect(() => {
-    onHoverStateRef.current = onHoverState;
+    mapViewStyleRef.current = mapViewStyle;
+    layerModeRef.current = layerMode;
+    showSafeRouteRef.current = showSafeRoute;
+    riskZonesRef.current = riskZones;
+    incidentsRef.current = incidents;
     onSelectStateRef.current = onSelectState;
     onSelectStationRef.current = onSelectStation;
     onSelectCitizenReportRef.current = onSelectCitizenReport;
     onSelectRiskZoneRef.current = onSelectRiskZone;
-    riskZonesRef.current = riskZones;
+    onHoverStateRef.current = onHoverState;
   });
 
-  // Initialize MapLibre GL JS Map Instance ONCE on component mount
+  // Helper to wire MapLibre layer event handlers cleanly (survives style reloads cleanly too)
+  const attachLayerInteractions = (map: maplibregl.Map) => {
+    const popup =
+      popupRef.current ||
+      new maplibregl.Popup({
+        closeButton: false,
+        closeOnClick: false,
+        offset: 12,
+        className: 'samvedna-map-popup',
+      });
+    popupRef.current = popup;
+
+    const showHoverPopup = (lngLat: [number, number], html: string) => {
+      map.getCanvas().style.cursor = 'pointer';
+      popup.setLngLat(lngLat).setHTML(html).addTo(map);
+    };
+
+    const hideHoverPopup = () => {
+      map.getCanvas().style.cursor = '';
+      popup.remove();
+    };
+
+    // States Hover
+    map.on('mousemove', 'ne-states-fill', (e) => {
+      const topHits = map.queryRenderedFeatures(e.point, { layers: INTERACTIVE_POINT_LAYERS.filter((id) => Boolean(map.getLayer(id))) });
+      if (topHits.length > 0) return;
+
+      if (e.features && e.features.length > 0) {
+        map.getCanvas().style.cursor = 'pointer';
+        const feature = e.features[0];
+        onHoverStateRef.current(feature.properties?.name || null);
+        if (hoveredIdRef.current !== null) {
+          map.setFeatureState({ source: 'ne-states-source', id: hoveredIdRef.current }, { hover: false });
+        }
+        hoveredIdRef.current = feature.id as string | number;
+        map.setFeatureState({ source: 'ne-states-source', id: hoveredIdRef.current }, { hover: true });
+      }
+    });
+
+    map.on('mouseleave', 'ne-states-fill', () => {
+      map.getCanvas().style.cursor = '';
+      onHoverStateRef.current(null);
+      if (hoveredIdRef.current !== null) {
+        map.setFeatureState({ source: 'ne-states-source', id: hoveredIdRef.current }, { hover: false });
+      }
+      hoveredIdRef.current = null;
+    });
+
+    map.on('click', 'ne-states-fill', (e) => {
+      const topHits = map.queryRenderedFeatures(e.point, { layers: INTERACTIVE_POINT_LAYERS.filter((id) => Boolean(map.getLayer(id))) });
+      if (topHits.length > 0) return;
+
+      if (e.features && e.features.length > 0) {
+        const stateId = e.features[0].properties?.id;
+        const foundState = NORTHEAST_STATES.find((s) => s.id === stateId);
+        if (foundState) {
+          onSelectStateRef.current(foundState);
+          onSelectStationRef.current(null);
+          onSelectCitizenReportRef.current(null);
+          onSelectRiskZoneRef.current?.(null);
+          map.flyTo({
+            center: [foundState.center[1], foundState.center[0]],
+            zoom: 7.5,
+            pitch: mapViewStyleRef.current === 'terrain' ? 48 : 0,
+            bearing: mapViewStyleRef.current === 'terrain' ? -14 : 0,
+            duration: 1100,
+          });
+        }
+      }
+    });
+
+    // Cluster clicks (Risk Zones + Incidents)
+    const bindClusterClick = (layerId: string, sourceId: string) => {
+      map.on('click', layerId, async (e) => {
+        const features = map.queryRenderedFeatures(e.point, { layers: [layerId] });
+        if (!features.length) return;
+        const clusterId = features[0].properties?.cluster_id;
+        const coords = (features[0].geometry as any)?.coordinates as [number, number] | undefined;
+        const source = map.getSource(sourceId) as maplibregl.GeoJSONSource | undefined;
+        if (source && clusterId != null && coords) {
+          try {
+            const zoom = await source.getClusterExpansionZoom(clusterId);
+            map.easeTo({ center: coords, zoom: Math.min(15, zoom + 0.4), duration: 500 });
+          } catch {
+            map.easeTo({ center: coords, zoom: map.getZoom() + 2, duration: 500 });
+          }
+        }
+      });
+      map.on('mouseenter', layerId, () => {
+        map.getCanvas().style.cursor = 'pointer';
+      });
+      map.on('mouseleave', layerId, hideHoverPopup);
+    };
+
+    bindClusterClick('risk-clusters', 'risk-zones-source');
+    bindClusterClick('incident-clusters', 'incidents-source');
+
+    // Risk Zone Point Interactions
+    map.on('mouseenter', 'risk-unclustered-point', (e) => {
+      const f = e.features?.[0];
+      const coords = (f?.geometry as any)?.coordinates as [number, number] | undefined;
+      if (!f || !coords) return;
+      const lvl = f.properties?.risk_level || 'LOW';
+      const pct = f.properties?.pct_label || '';
+      const status = String(f.properties?.data_status || 'live').toUpperCase();
+      showHoverPopup(
+        coords,
+        `<div style="font-family:ui-monospace,monospace;font-size:11px;color:#202622;"><strong>ML Risk: ${lvl} (${pct})</strong><div style="color:#536A72;font-size:10px;">Status: ${status}</div></div>`
+      );
+    });
+    map.on('mouseleave', 'risk-unclustered-point', hideHoverPopup);
+    map.on('click', 'risk-unclustered-point', (e) => {
+      const zoneId = e.features?.[0]?.properties?.id;
+      const zone = riskZonesRef.current.find((z) => z.id === zoneId);
+      if (zone) {
+        onSelectRiskZoneRef.current?.(zone);
+        onSelectStateRef.current(null);
+        onSelectStationRef.current(null);
+        onSelectCitizenReportRef.current(null);
+      }
+    });
+
+    // Incident Point Interactions
+    map.on('mouseenter', 'incident-unclustered-point', (e) => {
+      const f = e.features?.[0];
+      const coords = (f?.geometry as any)?.coordinates as [number, number] | undefined;
+      if (!f || !coords) return;
+      const t = String(f.properties?.type || 'incident').toUpperCase();
+      const st = String(f.properties?.status || 'reported').toUpperCase();
+      showHoverPopup(
+        coords,
+        `<div style="font-family:ui-monospace,monospace;font-size:11px;color:#202622;"><strong>${t} INCIDENT</strong><div style="color:#8E2F2B;font-size:10px;">Status: ${st}</div></div>`
+      );
+    });
+    map.on('mouseleave', 'incident-unclustered-point', hideHoverPopup);
+    map.on('click', 'incident-unclustered-point', (e) => {
+      const incId = e.features?.[0]?.properties?.id;
+      const inc = incidentsRef.current.find((i) => i.id === incId);
+      if (inc) {
+        onSelectCitizenReportRef.current(mapIncidentOutToCitizenReport(inc));
+        onSelectStateRef.current(null);
+        onSelectStationRef.current(null);
+        onSelectRiskZoneRef.current?.(null);
+      }
+    });
+
+    // Reference Monitoring Station Interactions
+    map.on('mouseenter', 'monitoring-points-layer', (e) => {
+      const f = e.features?.[0];
+      const coords = (f?.geometry as any)?.coordinates as [number, number] | undefined;
+      if (!f || !coords) return;
+      showHoverPopup(
+        coords,
+        `<div style="font-family:ui-monospace,monospace;font-size:11px;color:#202622;"><strong>Station ${f.properties?.id}: ${f.properties?.name}</strong><div style="color:#536A72;font-size:10px;">Rain 24h: ${f.properties?.rainfall24hMm}mm</div></div>`
+      );
+    });
+    map.on('mouseleave', 'monitoring-points-layer', hideHoverPopup);
+    map.on('click', 'monitoring-points-layer', (e) => {
+      const stId = e.features?.[0]?.properties?.id;
+      const station = MONITORING_POINTS.find((s) => s.id === stId);
+      if (station) {
+        onSelectStationRef.current(station);
+        onSelectStateRef.current(null);
+        onSelectCitizenReportRef.current(null);
+        onSelectRiskZoneRef.current?.(null);
+      }
+    });
+  };
+
+  // 1. Initialize MapLibre ONCE on mount
   useEffect(() => {
     if (!mapContainerRef.current) return;
 
-    const initialStyle = mapViewStyle === 'terrain' ? WARM_TERRAIN_MAP_STYLE : SATELLITE_HYBRID_MAP_STYLE;
-    currentAppliedStyleRef.current = mapViewStyle;
-
-    const map = new maplibregl.Map({
-      container: mapContainerRef.current,
-      style: initialStyle,
-      center: NE_CENTER,
-      zoom: 6.3,
-      pitch: mapViewStyle === 'terrain' ? 52 : 0,
-      bearing: mapViewStyle === 'terrain' ? -14 : 0,
-      maxPitch: mapViewStyle === 'terrain' ? 85 : 0,
-      minZoom: 4.5,
-      maxZoom: 18,
-      fadeDuration: 0,     // Instant tile swap on zoom without slow blur cross-fading
-      maxTileCacheSize: 120, // High-performance tile memory caching
-      renderWorldCopies: false,
-      maxBounds: [
-        [68.0, 6.0],       // Southwest coordinates [lng, lat] (India / Arabian Sea)
-        [100.0, 37.0],      // Northeast coordinates [lng, lat] (NE Region / Border)
-      ],
-      attributionControl: false,
-    });
+    const initialStyle = mapViewStyle === 'satellite' ? SATELLITE_HYBRID_MAP_STYLE : WARM_TERRAIN_MAP_STYLE;
+    let map: maplibregl.Map;
+    try {
+      map = new maplibregl.Map({
+        container: mapContainerRef.current,
+        style: initialStyle,
+        center: NE_CENTER,
+        zoom: 5.8,
+        pitch: mapViewStyle === 'terrain' ? 48 : 0,
+        maxPitch: mapViewStyle === 'terrain' ? 80 : 0,
+        bearing: mapViewStyle === 'terrain' ? -14 : 0,
+        minZoom: 4.5,
+        maxZoom: 18,
+        fadeDuration: 0,
+        maxTileCacheSize: 120,
+        renderWorldCopies: false,
+        maxBounds: [
+          [68.0, 6.0],
+          [100.0, 37.0],
+        ],
+        attributionControl: false,
+      });
+    } catch (err: any) {
+      console.error('MapLibre WebGL initialization failed:', err);
+      setMapInitError('Interactive WebGL map could not initialize on this browser context.');
+      setIsMapLoading(false);
+      return;
+    }
 
     mapRef.current = map;
 
-    // Safety fallback: ensure loading spinner is dismissed even if network tiles stall or load event is delayed
     const loadingTimeout = setTimeout(() => {
       setIsMapLoading(false);
-      if (mapContainerRef.current && mapRef.current) {
+      if (mapRef.current) {
         mapRef.current.resize();
       }
     }, 2500);
 
-    // Handle container resize cleanly
     const handleResize = () => {
-      if (mapRef.current) {
-        mapRef.current.resize();
-      }
+      mapRef.current?.resize();
     };
     window.addEventListener('resize', handleResize);
 
+    map.on('styleimagemissing', (e) => {
+      const id = e.id;
+      if (id.startsWith('cluster-badge-')) {
+        const countLabel = id.replace('cluster-badge-', '');
+        const img = buildTextBadgeImageData(countLabel);
+        if (img && !map.hasImage(id)) {
+          map.addImage(id, img);
+        }
+      } else if (id.startsWith('incident-pin-')) {
+        ensureIncidentIcons(map);
+      }
+    });
+
     map.on('error', (e) => {
-      console.warn('MapLibre error encountered:', e);
+      console.warn('MapLibre warning/tile error:', e?.error?.message || e);
       setIsMapLoading(false);
+      if (String(e?.error?.message || '').toLowerCase().includes('tile')) {
+        setTileWarning(true);
+      }
     });
 
     map.on('load', () => {
       clearTimeout(loadingTimeout);
       setIsMapLoading(false);
+      setTileWarning(false);
       try {
-        setupMapSourcesAndLayers(map, mapViewStyle, showSafeRoute, riskZonesRef.current);
+        setupMapSourcesAndLayers(
+          map,
+          mapViewStyleRef.current,
+          showSafeRouteRef.current,
+          layerModeRef.current,
+          riskZonesRef.current,
+          incidentsRef.current
+        );
+        attachLayerInteractions(map);
       } catch (err) {
         console.error('Failed to setup map layers on load:', err);
       }
-
-      // Hover Interactions for States using stable ref
-      const handleMouseMove = (e: maplibregl.MapLayerMouseEvent) => {
-        if (e.features && e.features.length > 0) {
-          map.getCanvas().style.cursor = 'pointer';
-          const feature = e.features[0];
-          onHoverStateRef.current(feature.properties?.name || null);
-
-          if (hoveredIdRef.current !== null) {
-            map.setFeatureState(
-              { source: 'ne-states-source', id: hoveredIdRef.current },
-              { hover: false }
-            );
-          }
-          hoveredIdRef.current = feature.id as string | number;
-          map.setFeatureState(
-            { source: 'ne-states-source', id: hoveredIdRef.current },
-            { hover: true }
-          );
-        }
-      };
-
-      const handleMouseLeave = () => {
-        map.getCanvas().style.cursor = '';
-        onHoverStateRef.current(null);
-        if (hoveredIdRef.current !== null) {
-          map.setFeatureState(
-            { source: 'ne-states-source', id: hoveredIdRef.current },
-            { hover: false }
-          );
-        }
-        hoveredIdRef.current = null;
-      };
-
-      const handleClick = (e: maplibregl.MapLayerMouseEvent) => {
-        if (e.features && e.features.length > 0) {
-          const stateId = e.features[0].properties?.id;
-          const foundState = NORTHEAST_STATES.find((s) => s.id === stateId);
-          if (foundState) {
-            onSelectStateRef.current(foundState);
-            onSelectStationRef.current(null);
-            onSelectCitizenReportRef.current(null);
-            map.flyTo({
-              center: [foundState.center[1], foundState.center[0]],
-              zoom: 7.5,
-              pitch: mapViewStyle === 'terrain' ? 52 : 0,
-              bearing: mapViewStyle === 'terrain' ? -14 : 0,
-              duration: 1200,
-            });
-          }
-        }
-      };
-
-      map.on('mousemove', 'ne-states-fill', handleMouseMove);
-      map.on('mouseleave', 'ne-states-fill', handleMouseLeave);
-      map.on('click', 'ne-states-fill', handleClick);
-
-      // Monitoring Station Markers
-      MONITORING_POINTS.forEach((station) => {
-        const el = document.createElement('div');
-        el.className = 'group relative cursor-pointer z-30';
-        el.setAttribute('title', `Monitoring Station: ${station.name} (${station.id}) • Static Reference Sensor`);
-
-        const colorBg =
-          station.riskLevel === 'CRITICAL' || station.riskLevel === 'HIGH'
-            ? 'bg-[#C6533C]'
-            : station.riskLevel === 'WATCH'
-            ? 'bg-[#D88A32]'
-            : 'bg-[#23483A]';
-
-        el.innerHTML = `
-          <div class="relative flex items-center justify-center">
-            <span class="animate-ping absolute inline-flex h-5 w-5 rounded-full opacity-60 ${colorBg}"></span>
-            <div class="relative inline-flex rounded-full h-4 w-4 border-2 border-[#FAF9F3] items-center justify-center font-mono text-[8px] font-black text-white shadow-md ${colorBg}">
-              ●
-            </div>
-            <div class="absolute -bottom-6 px-1.5 py-0.5 rounded bg-[#202622]/90 text-white font-mono text-[9px] font-bold whitespace-nowrap shadow border border-[#C7B89B]/40 opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none z-40">
-              Station ${station.id}: ${station.name} (Sensor Node)
-            </div>
-          </div>
-        `;
-
-        el.addEventListener('click', (ev) => {
-          ev.stopPropagation();
-          onSelectStationRef.current(station);
-          onSelectStateRef.current(null);
-          onSelectCitizenReportRef.current(null);
-          map.flyTo({
-            center: [station.lng, station.lat],
-            zoom: 8.5,
-            pitch: mapViewStyle === 'terrain' ? 50 : 0,
-            bearing: mapViewStyle === 'terrain' ? -14 : 0,
-            duration: 1200,
-          });
-        });
-
-        const marker = new maplibregl.Marker({ element: el })
-          .setLngLat([station.lng, station.lat])
-          .addTo(map);
-
-        stationMarkersRef.current.push(marker);
-      });
-
-      // Citizen Report Markers are dynamically rendered via dedicated useEffect below
     });
 
     return () => {
       clearTimeout(loadingTimeout);
       window.removeEventListener('resize', handleResize);
-      stationMarkersRef.current.forEach((m) => m.remove());
-      citizenMarkersRef.current.forEach((m) => m.remove());
-      riskMarkersRef.current.forEach((m) => m.remove());
-      if (userMarkerRef.current) userMarkerRef.current.remove();
+      popupRef.current?.remove();
+      userMarkerRef.current?.remove();
       map.remove();
     };
-  }, []); // Mount ONCE with empty dependency array!
+    // Mount once
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-  // Dynamically update map style and camera perspective when switching between Satellite and Terrain modes
+  // 2. Switch Satellite / Terrain cleanly without getting blocked by transient isStyleLoaded() state
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !map.isStyleLoaded()) return;
-
-    // Only set style if the style actually changed from current applied style
+    if (!map) return;
     if (currentAppliedStyleRef.current === mapViewStyle) return;
     currentAppliedStyleRef.current = mapViewStyle;
 
@@ -666,56 +987,57 @@ export const NeMap3D: React.FC<NeMap3DProps> = ({
       map.setBearing(0);
     } else {
       map.setStyle(WARM_TERRAIN_MAP_STYLE);
-      map.setMaxPitch(85);
-      map.setPitch(52);
+      map.setMaxPitch(80);
+      map.setPitch(48);
       map.setBearing(-14);
     }
 
     map.once('style.load', () => {
       map.jumpTo({ center: currentCenter, zoom: currentZoom });
       try {
-        setupMapSourcesAndLayers(map, mapViewStyle, showSafeRoute, riskZonesRef.current);
+        setupMapSourcesAndLayers(
+          map,
+          mapViewStyle,
+          showSafeRouteRef.current,
+          layerModeRef.current,
+          riskZonesRef.current,
+          incidentsRef.current
+        );
       } catch (err) {
         console.error('Failed to setup layers on style load:', err);
       }
     });
-  }, [mapViewStyle, showSafeRoute]);
+  }, [mapViewStyle]);
 
-  // Live update map marker text when language changes without re-creating map
-  useEffect(() => {
-    citizenMarkersRef.current.forEach((marker) => {
-      const labelSpan = marker.getElement().querySelector('.report-marker-text');
-      if (labelSpan) {
-        const cat = labelSpan.getAttribute('data-category');
-        if (cat) {
-          labelSpan.textContent = t(`hazards.${cat}`);
-        }
-      }
-    });
-  }, [t, language]);
-
-  // Update Safe Route visibility
+  // 3. Update Safe Route visibility
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !map.isStyleLoaded()) return;
-
+    if (!map) return;
     if (map.getLayer('safe-route-line')) {
       map.setPaintProperty('safe-route-line', 'line-opacity', showSafeRoute ? 0.95 : 0);
     }
   }, [showSafeRoute]);
 
-  // Update User Location Ring Marker
+  // 4. Update User Location Ring Marker (or remove if cleared)
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !userLocation) return;
+    if (!map) return;
+
+    if (!userLocation) {
+      if (userMarkerRef.current) {
+        userMarkerRef.current.remove();
+        userMarkerRef.current = null;
+      }
+      return;
+    }
 
     if (!userMarkerRef.current) {
       const el = document.createElement('div');
       el.className = 'relative flex items-center justify-center z-30';
+      el.setAttribute('aria-label', 'Current detected user location');
       el.innerHTML = `
-        <span class="animate-ping absolute inline-flex h-8 w-8 rounded-full bg-[#23483A] opacity-40"></span>
-        <span class="animate-pulse absolute inline-flex h-5 w-5 rounded-full border-2 border-[#23483A]"></span>
-        <div class="relative w-3 h-3 rounded-full bg-[#23483A] border-2 border-[#FAF9F3]"></div>
+        <span class="absolute inline-flex h-7 w-7 rounded-full bg-[#23483A]/25 border border-[#23483A]"></span>
+        <div class="relative w-3.5 h-3.5 rounded-full bg-[#23483A] border-2 border-[#FAF9F3] shadow-md"></div>
       `;
       userMarkerRef.current = new maplibregl.Marker({ element: el })
         .setLngLat(userLocation)
@@ -725,36 +1047,57 @@ export const NeMap3D: React.FC<NeMap3DProps> = ({
     }
   }, [userLocation]);
 
-  // Update Layer mode paint properties for 2D/3D Risk / Rainfall Overlay
+  // 5. Update Layer mode paint properties
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !map.isStyleLoaded()) return;
+    if (!map || !map.getLayer('ne-states-fill')) return;
 
-    if (map.getLayer('ne-states-fill')) {
-      if (layerMode === 'risk' || layerMode === 'terrain') {
-        map.setPaintProperty('ne-states-fill', 'fill-color', [
-          'case',
-          ['boolean', ['feature-state', 'hover'], false],
-          '#23483A',
-          ['==', ['get', 'riskLevel'], 'CRITICAL'], mapViewStyle === 'terrain' ? '#5C1D1A' : '#8E2F2B',
-          ['==', ['get', 'riskLevel'], 'HIGH'], mapViewStyle === 'terrain' ? '#8A3525' : '#C6533C',
-          ['==', ['get', 'riskLevel'], 'WATCH'], mapViewStyle === 'terrain' ? '#965C22' : '#D88A32',
-          '#23483A',
-        ]);
-        map.setPaintProperty('ne-states-fill', 'fill-opacity', [
-          'case',
-          ['boolean', ['feature-state', 'hover'], false],
-          mapViewStyle === 'terrain' ? 0.45 : 0.28,
-          mapViewStyle === 'terrain' ? 0.25 : 0.15,
-        ]);
-      } else if (layerMode === 'rainfall') {
-        map.setPaintProperty('ne-states-fill', 'fill-color', '#536A72');
-        map.setPaintProperty('ne-states-fill', 'fill-opacity', 0.20);
-      }
+    if (layerMode === 'risk' || layerMode === 'terrain') {
+      map.setPaintProperty('ne-states-fill', 'fill-color', [
+        'case',
+        ['boolean', ['feature-state', 'hover'], false],
+        '#23483A',
+        ['==', ['get', 'riskLevel'], 'HIGH'], '#C6533C',
+        ['==', ['get', 'riskLevel'], 'MEDIUM'], '#D88A32',
+        '#23483A',
+      ]);
+      map.setPaintProperty('ne-states-fill', 'fill-opacity', [
+        'case',
+        ['boolean', ['feature-state', 'hover'], false],
+        mapViewStyle === 'terrain' ? 0.34 : 0.24,
+        mapViewStyle === 'terrain' ? 0.16 : 0.1,
+      ]);
+    } else if (layerMode === 'rainfall') {
+      map.setPaintProperty('ne-states-fill', 'fill-color', '#536A72');
+      map.setPaintProperty('ne-states-fill', 'fill-opacity', 0.18);
     }
   }, [layerMode, mapViewStyle]);
 
-  // Fly camera to selection cleanly
+  // 6. Fly camera cleanly to explicit focus requests (My Area / Reset / Selections)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !focusLocation) return;
+    map.flyTo({
+      center: [focusLocation.lng, focusLocation.lat],
+      zoom: focusLocation.zoom ?? 9.5,
+      pitch: mapViewStyleRef.current === 'terrain' ? 48 : 0,
+      bearing: mapViewStyleRef.current === 'terrain' ? -14 : 0,
+      duration: 1200,
+    });
+  }, [focusLocation]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || resetViewSeq === 0) return;
+    map.flyTo({
+      center: NE_CENTER,
+      zoom: 5.8,
+      pitch: mapViewStyleRef.current === 'terrain' ? 48 : 0,
+      bearing: mapViewStyleRef.current === 'terrain' ? -14 : 0,
+      duration: 1100,
+    });
+  }, [resetViewSeq]);
+
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -763,280 +1106,164 @@ export const NeMap3D: React.FC<NeMap3DProps> = ({
       map.flyTo({
         center: [selectedStation.lng, selectedStation.lat],
         zoom: 8.5,
-        pitch: mapViewStyle === 'terrain' ? 50 : 0,
-        bearing: mapViewStyle === 'terrain' ? -14 : 0,
-        duration: 1200,
+        pitch: mapViewStyleRef.current === 'terrain' ? 48 : 0,
+        bearing: mapViewStyleRef.current === 'terrain' ? -14 : 0,
+        duration: 1000,
       });
     } else if (selectedState) {
       map.flyTo({
         center: [selectedState.center[1], selectedState.center[0]],
         zoom: 7.5,
-        pitch: mapViewStyle === 'terrain' ? 52 : 0,
-        bearing: mapViewStyle === 'terrain' ? -14 : 0,
-        duration: 1400,
+        pitch: mapViewStyleRef.current === 'terrain' ? 48 : 0,
+        bearing: mapViewStyleRef.current === 'terrain' ? -14 : 0,
+        duration: 1100,
       });
     }
-  }, [selectedState, selectedStation, mapViewStyle]);
+  }, [selectedState, selectedStation]);
 
-  // Fly camera to selected risk zone
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !selectedRiskZone || selectedRiskZone.lat == null || selectedRiskZone.lng == null) return;
 
     map.flyTo({
       center: [selectedRiskZone.lng, selectedRiskZone.lat],
-      zoom: 8.5,
-      pitch: mapViewStyle === 'terrain' ? 50 : 0,
-      bearing: mapViewStyle === 'terrain' ? -14 : 0,
-      duration: 1200,
+      zoom: 9.0,
+      pitch: mapViewStyleRef.current === 'terrain' ? 48 : 0,
+      bearing: mapViewStyleRef.current === 'terrain' ? -14 : 0,
+      duration: 1000,
     });
-  }, [selectedRiskZone, mapViewStyle]);
+  }, [selectedRiskZone]);
 
-  // Render Live Risk Markers on MapLibre
+  // 7. Efficient GeoJSON Source updates for Risk Zones & Incidents (no recreating DOM nodes!)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || isMapLoading) return;
 
-    // Clear previous live risk markers
-    riskMarkersRef.current.forEach((m) => m.remove());
-    riskMarkersRef.current = [];
-
-    // Dynamically update state boundary polygon live risk levels based on real ML data
     const stateSource = map.getSource('ne-states-source') as maplibregl.GeoJSONSource | undefined;
-    if (stateSource && stateSource.setData) {
+    if (stateSource?.setData) {
       /* eslint-disable-next-line @typescript-eslint/no-explicit-any */
       stateSource.setData(getNeStatesGeoJsonWithLiveRisk(riskZones) as any);
     }
 
-    if (!riskZones || riskZones.length === 0) return;
+    const riskSource = map.getSource('risk-zones-source') as maplibregl.GeoJSONSource | undefined;
+    if (riskSource?.setData) {
+      /* eslint-disable-next-line @typescript-eslint/no-explicit-any */
+      riskSource.setData(getRiskZonesGeoJson(riskZones) as any);
+    }
+  }, [riskZones, isMapLoading]);
 
-    riskZones.forEach((zone) => {
-      if (zone.lat == null || zone.lng == null) return;
-      const category = classifyRiskLevel(zone.risk_score);
-      const colorBg =
-        category === 'HIGH'
-          ? 'bg-[#C6533C]'
-          : category === 'MEDIUM'
-          ? 'bg-[#D88A32]'
-          : 'bg-[#23483A]';
-
-      const borderColor =
-        category === 'HIGH'
-          ? 'border-[#C6533C]'
-          : category === 'MEDIUM'
-          ? 'border-[#D88A32]'
-          : 'border-[#23483A]';
-
-      const el = document.createElement('div');
-      el.className = 'group relative cursor-pointer z-30';
-      el.setAttribute('data-testid', `risk-zone-${zone.id}`);
-
-      el.innerHTML = `
-        <div class="relative flex items-center justify-center">
-          <span class="animate-ping absolute inline-flex h-6 w-6 rounded-full opacity-60 ${colorBg}"></span>
-          <div class="relative inline-flex rounded-full h-5 w-5 border-2 border-[#FAF9F3] items-center justify-center font-mono text-[9px] font-black text-white shadow-lg ${colorBg}">
-            ●
-          </div>
-          <div class="absolute -bottom-6 px-1.5 py-0.5 rounded bg-[#202622]/90 text-white font-mono text-[9px] font-bold whitespace-nowrap shadow border ${borderColor} opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none">
-            ${category} (${(zone.risk_score * 100).toFixed(0)}%)
-          </div>
-        </div>
-      `;
-
-      el.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        onSelectRiskZoneRef.current?.(zone);
-        onSelectStateRef.current(null);
-        onSelectStationRef.current(null);
-        onSelectCitizenReportRef.current(null);
-        map.flyTo({
-          center: [zone.lng!, zone.lat!],
-          zoom: 8.5,
-          pitch: mapViewStyle === 'terrain' ? 50 : 0,
-          bearing: mapViewStyle === 'terrain' ? -14 : 0,
-          duration: 1200,
-        });
-      });
-
-      const marker = new maplibregl.Marker({ element: el })
-        .setLngLat([zone.lng, zone.lat])
-        .addTo(map);
-
-      riskMarkersRef.current.push(marker);
-    });
-  }, [riskZones, isMapLoading, mapViewStyle]);
-
-  // Render Incident Markers on MapLibre (Live from backend incidents)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || isMapLoading) return;
 
-    // Clear previous incident markers
-    citizenMarkersRef.current.forEach((m) => m.remove());
-    citizenMarkersRef.current = [];
-
-    const reportsToRender: {
-      id: string;
-      lat: number;
-      lng: number;
-      category: string;
-      label: string;
-      statusBadge: string;
-      statusBg: string;
-      reportObj: CitizenMapReport;
-    }[] = (incidents || []).map((inc) => {
-      const report = mapIncidentOutToCitizenReport(inc);
-      let statusBg = 'bg-[#D88A32] text-white'; // amber for reported
-      if (inc.status === 'verified') statusBg = 'bg-[#23483A] text-white';
-      else if (inc.status === 'assigned') statusBg = 'bg-[#1F4E5B] text-white';
-      else if (inc.status === 'resolved') statusBg = 'bg-[#2E6F40] text-white';
-      else if (inc.status === 'rejected') statusBg = 'bg-[#536A72] text-white';
-
-      return {
-        id: inc.id,
-        lat: inc.lat,
-        lng: inc.lng,
-        category: inc.type,
-        label: inc.type.toUpperCase(),
-        statusBadge: inc.status.toUpperCase(),
-        statusBg,
-        reportObj: report,
-      };
-    });
-
-    reportsToRender.forEach((item) => {
-      const el = document.createElement('div');
-      el.className = 'group relative cursor-pointer z-30';
-      el.setAttribute('data-testid', `incident-marker-${item.id}`);
-
-      el.innerHTML = `
-        <div class="relative flex flex-col items-center">
-          <div class="px-2 py-1 bg-[#FAF9F3] border border-[#A87C58] rounded-md shadow-md text-[10px] font-mono font-bold text-[#202622] flex items-center space-x-1.5 hover:scale-105 transition-transform">
-            <span>📍</span>
-            <span class="report-marker-text" data-category="${item.category}">${item.label}</span>
-            <span class="px-1 py-0.2 text-[8px] font-bold rounded ${item.statusBg}">${item.statusBadge}</span>
-          </div>
-        </div>
-      `;
-
-      el.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        onSelectCitizenReportRef.current(item.reportObj);
-        onSelectStateRef.current(null);
-        onSelectStationRef.current(null);
-        onSelectRiskZoneRef.current?.(null);
-        map.flyTo({
-          center: [item.lng, item.lat],
-          zoom: 9.0,
-          pitch: mapViewStyle === 'terrain' ? 45 : 0,
-          bearing: mapViewStyle === 'terrain' ? -14 : 0,
-          duration: 1200,
-        });
-      });
-
-      const marker = new maplibregl.Marker({ element: el })
-        .setLngLat([item.lng, item.lat])
-        .addTo(map);
-
-      citizenMarkersRef.current.push(marker);
-    });
-  }, [incidents, isMapLoading, mapViewStyle]);
+    const incidentSource = map.getSource('incidents-source') as maplibregl.GeoJSONSource | undefined;
+    if (incidentSource?.setData) {
+      /* eslint-disable-next-line @typescript-eslint/no-explicit-any */
+      incidentSource.setData(getIncidentsGeoJson(incidents) as any);
+    }
+  }, [incidents, isMapLoading]);
 
   return (
-    <div
-      ref={mapContainerRef}
-      className="relative w-full h-[85vh] sm:h-[88vh] min-h-[500px] rounded-2xl overflow-hidden shadow-lg border border-[#C7B89B]/40 bg-[#101412]"
-    >
-      {/* Live Status Indicators (ML Risk + Incidents) */}
-      <div className="absolute top-3 left-3 z-20 pointer-events-auto flex flex-col space-y-1.5">
-        {authStatus === 'bootstrapping' ? (
+    <div className="relative w-full h-[calc(100vh-140px)] min-h-[460px] rounded-2xl overflow-hidden shadow-inner border border-[#C7B89B]/60 bg-[#E8E6DC]">
+      <div
+        ref={mapContainerRef}
+        className="w-full h-full"
+        aria-label="Northeast India 3D Risk Monitoring Map"
+      />
+
+      {mapInitError && (
+        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center p-6 bg-[#F4F1E8] text-center space-y-2">
+          <AlertOctagon className="w-8 h-8 text-[#8E2F2B]" />
+          <p className="text-sm font-heading font-bold text-[#202622]">{mapInitError}</p>
+          <p className="text-xs font-mono text-[#536A72] max-w-md">
+            Risk telemetry and My Area assessment cards remain active via the controls below.
+          </p>
+        </div>
+      )}
+
+      {/* Live Status Indicators (ML Risk + Incidents) — positioned cleanly below MapControlsOverlay top bar */}
+      <div className="absolute top-24 sm:top-16 left-2.5 sm:left-4 z-20 pointer-events-auto flex flex-col space-y-1.5 max-w-[calc(100%-1.5rem)]">
+        {tileWarning && (
+          <div className="flex items-center space-x-2 px-3 py-1 rounded-xl bg-[#202622]/90 border border-[#D88A32]/50 text-[#FAF9F3] shadow text-[11px] font-mono">
+            <AlertOctagon className="w-3.5 h-3.5 text-[#D88A32] shrink-0" />
+            <span>Map tiles degraded — risk data remains active</span>
+          </div>
+        )}
+
+        {/* Public Read-Only ML Risk Telemetry Status */}
+        {isRiskLoading ? (
           <div className="flex items-center space-x-2 px-3 py-1.5 rounded-xl bg-[#202622]/90 backdrop-blur-md border border-[#C7B89B]/40 text-[#FAF9F3] shadow-md text-xs font-mono">
             <Loader2 className="w-3.5 h-3.5 text-[#D88A32] animate-spin" />
-            <span>Initializing Operations Command...</span>
+            <span>Loading ML risk telemetry...</span>
           </div>
-        ) : authStatus === 'unauthenticated' ? (
-          <div className="flex items-center space-x-2 px-3 py-1.5 rounded-xl bg-[#202622]/90 backdrop-blur-md border border-[#C7B89B]/40 text-[#FAF9F3] shadow-md text-xs font-mono">
-            <ShieldAlert className="w-3.5 h-3.5 text-[#D88A32]" />
-            <span>Operations Authentication Required</span>
+        ) : riskError ? (
+          <div className="flex items-center space-x-2 px-3 py-1.5 rounded-xl bg-[#8E2F2B]/95 backdrop-blur-md border border-[#FF5252]/50 text-white shadow-lg text-xs font-mono">
+            <AlertOctagon className="w-4 h-4 text-red-200 shrink-0" />
+            <span className="max-w-[220px] truncate">{riskError}</span>
+            {onRetryRisk && (
+              <button
+                onClick={onRetryRisk}
+                className="ml-1 px-2 py-0.5 rounded bg-white/20 hover:bg-white/30 text-[10px] font-bold cursor-pointer transition-colors"
+              >
+                Retry
+              </button>
+            )}
           </div>
-        ) : authStatus === 'access_required' ? (
-          <div className="flex items-center space-x-2 px-3 py-1.5 rounded-xl bg-[#202622]/90 backdrop-blur-md border border-[#8E2F2B]/40 text-[#FAF9F3] shadow-md text-xs font-mono">
-            <AlertOctagon className="w-3.5 h-3.5 text-[#D88A32]" />
-            <span>Officer / Admin Access Required</span>
+        ) : riskZones && riskZones.length > 0 ? (
+          <div className="flex items-center space-x-2 px-3 py-1.5 rounded-xl bg-[#202622]/90 backdrop-blur-md border border-[#23483A]/80 text-[#FAF9F3] shadow-md text-xs font-mono">
+            <span className="w-2 h-2 rounded-full bg-[#00FF66]"></span>
+            <span>ML Risk: {riskZones.length} Zone{riskZones.length > 1 ? 's' : ''}</span>
           </div>
         ) : (
-          <>
-            {/* Live ML Risk Status Indicator */}
-            {isRiskLoading ? (
-              <div className="flex items-center space-x-2 px-3 py-1.5 rounded-xl bg-[#202622]/90 backdrop-blur-md border border-[#C7B89B]/40 text-[#FAF9F3] shadow-md text-xs font-mono">
-                <Loader2 className="w-3.5 h-3.5 text-[#D88A32] animate-spin" />
-                <span>Connecting to live ML risk telemetry...</span>
-              </div>
-            ) : riskError ? (
-              <div className="flex items-center space-x-2 px-3 py-1.5 rounded-xl bg-[#8E2F2B]/95 backdrop-blur-md border border-[#FF5252]/50 text-white shadow-lg text-xs font-mono">
-                <AlertOctagon className="w-4 h-4 text-red-200 shrink-0" />
-                <span className="max-w-[240px] truncate">{riskError}</span>
-                {onRetryRisk && (
-                  <button
-                    onClick={onRetryRisk}
-                    className="ml-1 px-2 py-0.5 rounded bg-white/20 hover:bg-white/30 text-[10px] font-bold cursor-pointer transition-colors"
-                  >
-                    Retry
-                  </button>
-                )}
-              </div>
-            ) : riskZones && riskZones.length > 0 ? (
-              <div className="flex items-center space-x-2 px-3 py-1.5 rounded-xl bg-[#202622]/90 backdrop-blur-md border border-[#23483A]/80 text-[#FAF9F3] shadow-md text-xs font-mono">
-                <span className="w-2 h-2 rounded-full bg-[#00FF66] animate-pulse"></span>
-                <span>Live ML Risk: {riskZones.length} Zone{riskZones.length > 1 ? 's' : ''} Active</span>
-              </div>
-            ) : (
-              <div className="flex items-center space-x-2 px-3 py-1.5 rounded-xl bg-[#202622]/85 backdrop-blur-md border border-[#C7B89B]/30 text-[#FAF9F3]/90 shadow-md text-xs font-mono">
-                <span className="w-2 h-2 rounded-full bg-blue-400"></span>
-                <span>Live ML Risk: 0 active zones</span>
-              </div>
-            )}
+          <div className="flex items-center space-x-2 px-3 py-1.5 rounded-xl bg-[#202622]/85 backdrop-blur-md border border-[#C7B89B]/30 text-[#FAF9F3] shadow-md text-xs font-mono">
+            <span className="w-2 h-2 rounded-full bg-[#536A72]"></span>
+            <span>ML Risk: 0 cached zones</span>
+          </div>
+        )}
 
-            {/* Live Incidents Status Indicator */}
-            {isIncidentsLoading ? (
-              <div className="flex items-center space-x-2 px-3 py-1.5 rounded-xl bg-[#202622]/90 backdrop-blur-md border border-[#C7B89B]/40 text-[#FAF9F3] shadow-md text-xs font-mono">
-                <Loader2 className="w-3.5 h-3.5 text-[#D88A32] animate-spin" />
-                <span>Connecting to live incident telemetry...</span>
-              </div>
-            ) : incidentError ? (
-              <div className="flex items-center space-x-2 px-3 py-1.5 rounded-xl bg-[#8E2F2B]/95 backdrop-blur-md border border-[#FF5252]/50 text-white shadow-lg text-xs font-mono">
-                <AlertOctagon className="w-4 h-4 text-red-200 shrink-0" />
-                <span className="max-w-[240px] truncate">{incidentError}</span>
-                {onRetryIncidents && (
-                  <button
-                    onClick={onRetryIncidents}
-                    className="ml-1 px-2 py-0.5 rounded bg-white/20 hover:bg-white/30 text-[10px] font-bold cursor-pointer transition-colors"
-                  >
-                    Retry
-                  </button>
-                )}
-              </div>
-            ) : incidents && incidents.length > 0 ? (
-              <div className="flex items-center space-x-2 px-3 py-1.5 rounded-xl bg-[#202622]/90 backdrop-blur-md border border-[#23483A]/80 text-[#FAF9F3] shadow-md text-xs font-mono">
-                <span className="w-2 h-2 rounded-full bg-[#00FF66] animate-pulse"></span>
-                <span>Live Incidents: {incidents.length} Active</span>
-              </div>
-            ) : (
-              <div className="flex items-center space-x-2 px-3 py-1.5 rounded-xl bg-[#202622]/85 backdrop-blur-md border border-[#C7B89B]/30 text-[#FAF9F3]/90 shadow-md text-xs font-mono">
-                <span className="w-2 h-2 rounded-full bg-[#536A72]"></span>
-                <span>Live Incidents: 0 Active</span>
-              </div>
+        {/* Authenticated Live Incidents Status Indicator */}
+        {authStatus !== 'authenticated' ? (
+          <div className="flex items-center space-x-2 px-3 py-1.5 rounded-xl bg-[#202622]/90 backdrop-blur-md border border-[#C7B89B]/40 text-[#FAF9F3] shadow-md text-xs font-mono">
+            <ShieldAlert className="w-3.5 h-3.5 text-[#D88A32]" />
+            <span>Sign in to view live incident reports</span>
+          </div>
+        ) : isIncidentsLoading ? (
+          <div className="flex items-center space-x-2 px-3 py-1.5 rounded-xl bg-[#202622]/90 backdrop-blur-md border border-[#C7B89B]/40 text-[#FAF9F3] shadow-md text-xs font-mono">
+            <Loader2 className="w-3.5 h-3.5 text-[#D88A32] animate-spin" />
+            <span>Loading live incidents...</span>
+          </div>
+        ) : incidentError ? (
+          <div className="flex items-center space-x-2 px-3 py-1.5 rounded-xl bg-[#8E2F2B]/95 backdrop-blur-md border border-[#FF5252]/50 text-white shadow-lg text-xs font-mono">
+            <AlertOctagon className="w-4 h-4 text-red-200 shrink-0" />
+            <span className="max-w-[220px] truncate">{incidentError}</span>
+            {onRetryIncidents && (
+              <button
+                onClick={onRetryIncidents}
+                className="ml-1 px-2 py-0.5 rounded bg-white/20 hover:bg-white/30 text-[10px] font-bold cursor-pointer transition-colors"
+              >
+                Retry
+              </button>
             )}
-          </>
+          </div>
+        ) : incidents && incidents.length > 0 ? (
+          <div className="flex items-center space-x-2 px-3 py-1.5 rounded-xl bg-[#202622]/90 backdrop-blur-md border border-[#23483A]/80 text-[#FAF9F3] shadow-md text-xs font-mono">
+            <span className="w-2 h-2 rounded-full bg-[#00FF66]"></span>
+            <span>Live Incidents: {incidents.length} Active</span>
+          </div>
+        ) : (
+          <div className="flex items-center space-x-2 px-3 py-1.5 rounded-xl bg-[#202622]/85 backdrop-blur-md border border-[#C7B89B]/30 text-[#FAF9F3] shadow-md text-xs font-mono">
+            <span className="w-2 h-2 rounded-full bg-[#536A72]"></span>
+            <span>Live Incidents: 0 Active</span>
+          </div>
         )}
       </div>
 
       {/* Subtle Map Loading Overlay */}
       {isMapLoading && (
-        <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-[#101412]/85 backdrop-blur-sm text-[#FAF9F3] transition-opacity duration-300 pointer-events-none">
-          <div className="flex items-center space-x-2.5 px-4 py-2.5 rounded-xl bg-[#202622]/90 border border-[#C7B89B]/30 shadow-lg">
+        <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-[#101412]/80 backdrop-blur-sm text-[#FAF9F3] transition-opacity duration-300 pointer-events-none">
+          <div className="flex items-center space-x-2.5 px-4 py-2.5 rounded-xl bg-[#202622]/95 border border-[#C7B89B]/30 shadow-lg">
             <Loader2 className="w-4 h-4 text-[#D88A32] animate-spin" />
-            <span className="text-xs font-mono font-bold tracking-wide">Loading Satellite Map...</span>
+            <span className="text-xs font-mono font-bold tracking-wide">Loading Regional Map...</span>
           </div>
         </div>
       )}

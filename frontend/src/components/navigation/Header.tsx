@@ -7,7 +7,6 @@ import { useTranslation } from '../../i18n/LanguageContext';
 import { useAudioAlert } from '../../hooks/useAudioAlert';
 import { useClickOutside } from '../../hooks/useClickOutside';
 import { QrCode, Shield, ShieldCheck, Globe, Volume2, VolumeX, LifeBuoy } from 'lucide-react';
-import { OperationsAuthModal } from './OperationsAuthModal';
 import { getAuthInfo, AuthInfo } from '../../services/api';
 
 interface HeaderProps {
@@ -38,31 +37,36 @@ export const Header: React.FC<HeaderProps> = ({ networkStatus, onOpenQrScanner, 
   }, []);
 
   const activeLangObj = languages.find((l) => l.code === language) || languages[0];
-  const isOpsUser = authInfo.status === 'authenticated';
   const role = authInfo.role;
+  const isOpsUser = authInfo.status === 'authenticated' && (role === 'officer' || role === 'admin');
+  const isSignedIn = authInfo.status === 'authenticated';
 
   const opsBadgeText =
     authInfo.status === 'bootstrapping'
       ? 'OPS: ...'
       : authInfo.status === 'unauthenticated'
-      ? `OPS: ${t('common.login') || 'LOGIN'}`
+      ? `SIGN IN`
       : authInfo.status === 'access_required'
       ? 'OPS: ACCESS REQ'
       : role === 'officer'
       ? `OPS: ${t('ops.badgeOfficer')}`
       : role === 'admin'
       ? `OPS: ${t('ops.badgeAdmin')}`
-      : `OPS: ${role ? role.toUpperCase() : t('common.login') || 'LOGIN'}`;
+      : role
+      ? role.toUpperCase()
+      : 'SIGN IN';
 
   const opsBadgeColor =
-    authInfo.status === 'authenticated'
+    isOpsUser
       ? 'bg-[#23483A]/10 border-[#23483A]/30 text-[#23483A] hover:bg-[#23483A]/20'
+      : isSignedIn
+      ? 'bg-[#536A72]/10 border-[#536A72]/30 text-[#202622] hover:bg-[#536A72]/20'
       : authInfo.status === 'access_required'
       ? 'bg-[#8E2F2B]/15 border-[#8E2F2B]/40 text-[#8E2F2B] hover:bg-[#8E2F2B]/25'
-      : 'bg-[#D88A32]/15 border-[#D88A32]/40 text-[#965C22] hover:bg-[#D88A32]/25';
+      : 'bg-[#D88A32]/15 border-[#D88A32]/40 text-[#7A4915] hover:bg-[#D88A32]/25';
 
   return (
-    <header className="sticky top-0 z-40 bg-[#FAF9F3]/95 backdrop-blur-md border-b border-[#C7B89B]/50 px-3 sm:px-4 py-3 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] font-sans">
+    <header className="sticky top-0 z-40 max-w-full overflow-x-hidden bg-[#FAF9F3]/95 backdrop-blur-md border-b border-[#C7B89B]/50 px-3 sm:px-4 py-3 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] font-sans">
       <div className="max-w-7xl mx-auto flex items-center justify-between gap-2">
         
         {/* Branding Title */}
@@ -81,9 +85,9 @@ export const Header: React.FC<HeaderProps> = ({ networkStatus, onOpenQrScanner, 
         </div>
 
         {/* Right Tools: Audio Alert Section, Language Selector, Data Badge, Network Indicator, Volunteer Verification */}
-        <div className="flex items-center space-x-1.5 sm:space-x-2 shrink-0 overflow-x-auto max-w-[65%] sm:max-w-none py-0.5 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-          {/* Audio Alert Section (Separated from main navigation by ~28-32px spacing & border) */}
-          <div className="hidden md:flex items-center pl-3 ml-3 sm:ml-6 sm:pl-6 border-l border-[#C7B89B]/50">
+        <div className="flex items-center space-x-1.5 sm:space-x-2 min-w-0 flex-1 justify-start sm:justify-end overflow-x-auto py-0.5 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          {/* Audio Alert Section */}
+          <div className="hidden lg:flex items-center pl-3 ml-2 border-l border-[#C7B89B]/50">
             <button
               onClick={() => {
                 setShowLangDropdown(false);
@@ -130,7 +134,7 @@ export const Header: React.FC<HeaderProps> = ({ networkStatus, onOpenQrScanner, 
             )}
           </div>
 
-          <DataSourceBadge type={isOpsUser ? 'live' : 'synthetic'} size="sm" />
+          <DataSourceBadge type={isSignedIn ? 'live' : 'synthetic'} size="sm" />
           <NetworkIndicator status={networkStatus} />
 
           {/* Operations Authorization Status & Command Access */}

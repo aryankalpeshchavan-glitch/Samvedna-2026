@@ -68,6 +68,14 @@ export function classifyRiskLevel(score: number): 'LOW' | 'MEDIUM' | 'HIGH' {
   return 'LOW';
 }
 
+export interface RiskPredictionRequest {
+  lat: number;
+  lng: number;
+  horizon_hours?: number;
+  features?: Record<string, number> | null;
+  resolve_live?: boolean;
+}
+
 export interface RiskPredictionResponse {
   risk_score: number;
   risk_level: string;
@@ -79,7 +87,33 @@ export interface RiskPredictionResponse {
   state?: string | null;
   district?: string | null;
   threshold?: number | null;
+  early_warning?: boolean | null;
   prediction_time?: string | null;
+  input_source?: string | null;
+}
+
+export interface RiskCoverageOut {
+  in_coverage: boolean;
+  coverage_region: string;
+  data_status: 'live' | 'cached' | 'stale' | 'outside_coverage' | 'unavailable' | 'fallback' | string;
+  message: string;
+  lat: number;
+  lng: number;
+  prediction?: RiskPredictionResponse | null;
+  nearest_zone_distance_km?: number | null;
+  environmental_inputs?: Record<string, number> | null;
+}
+
+export interface NotificationOut {
+  id?: string | number;
+  incident_id?: string | null;
+  recipient_id?: number | null;
+  channel?: string | null;
+  message?: string | null;
+  status?: string | null;
+  data_label?: string | null;
+  sent_at?: string | null;
+  created_at?: string | null;
 }
 
 export interface DecisionRequest {

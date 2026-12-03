@@ -32,6 +32,10 @@ async def health(db: AsyncSession = Depends(get_db), redis=Depends(get_redis)):
     except Exception:
         checks["notification_queue_depth"] = "unknown"
 
+    from app.services.prediction_service import prediction_service
+    ml_status = prediction_service.get_status()
+    checks["ml_model"] = "ok" if ml_status["loaded"] else "unavailable"
+
     healthy = all(v == "ok" for k, v in checks.items() if k in ("db", "redis"))
 
     # Import here to avoid circular import; version is set on the FastAPI app instance.
@@ -41,4 +45,5 @@ async def health(db: AsyncSession = Depends(get_db), redis=Depends(get_redis)):
         "version": getattr(_app, "version", "0.1.0"),
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "checks": checks,
+        "ml_model": ml_status,
     }

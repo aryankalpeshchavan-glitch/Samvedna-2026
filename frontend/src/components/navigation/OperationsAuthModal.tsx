@@ -11,8 +11,9 @@ import {
   EyeOff,
   Shield,
   Loader2,
+  User as UserIcon,
 } from 'lucide-react';
-import { login, logout, demoLogin, getUserRole } from '../../services/api';
+import { login, registerUser, logout, demoLogin, getUserRole } from '../../services/api';
 import { ModalPortal } from '../ui/ModalPortal';
 
 interface OperationsAuthModalProps {
@@ -26,6 +27,8 @@ export const OperationsAuthModal: React.FC<OperationsAuthModalProps> = ({
   onClose,
   onAuthChange,
 }) => {
+  const [mode, setMode] = useState<'login' | 'register'>('login');
+  const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -37,25 +40,56 @@ export const OperationsAuthModal: React.FC<OperationsAuthModalProps> = ({
 
   if (!isOpen) return null;
 
-  const handleLogin = async (e: React.FormEvent) => {
+  const formatAuthError = (err: any): string => {
+    const status = err?.status;
+    const msg = String(err?.message || '');
+    if (status === 401 || msg.includes('401') || msg.toLowerCase().includes('invalid credential') || msg.toLowerCase().includes('credential')) {
+      return 'Incorrect phone number or password. Please verify your credentials and try again.';
+    }
+    if (status === 403) {
+      return 'Your account does not have permission for this operation.';
+    }
+    if (status === 408 || msg.toLowerCase().includes('timed out')) {
+      return 'Authentication request timed out. The server may be waking up — please retry.';
+    }
+    if (err?.name === 'TypeError' || msg.toLowerCase().includes('failed to fetch') || msg.toLowerCase().includes('network')) {
+      return 'Network error: Unable to reach the Samvedna backend service.';
+    }
+    return msg || 'Authentication failed. Please try again.';
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!phone || !password) {
-      setError('Please provide phone number and password.');
+    const cleanPhone = phone.trim();
+    if (!cleanPhone || !password) {
+      setError('Please provide both your phone number and password.');
+      return;
+    }
+    if (mode === 'register' && !name.trim()) {
+      setError('Please enter your full name to register.');
+      return;
+    }
+    if (mode === 'register' && password.length < 6) {
+      setError('Password must be at least 6 characters long.');
       return;
     }
     setError(null);
     setLoading(true);
     try {
-      await login(phone.trim(), password);
+      if (mode === 'register') {
+        await registerUser({
+          name: name.trim(),
+          phone: cleanPhone,
+          password,
+          role: 'citizen',
+        });
+      }
+      await login(cleanPhone, password);
+      setPassword('');
       if (onAuthChange) onAuthChange();
       onClose();
     } catch (err: any) {
-      const msg = err?.message || 'Authentication failed';
-      if (msg.includes('401') || msg.toLowerCase().includes('credential')) {
-        setError('Invalid credentials. Please verify your phone number and password.');
-      } else {
-        setError(msg);
-      }
+      setError(formatAuthError(err));
     } finally {
       setLoading(false);
     }
@@ -220,8 +254,66 @@ export const OperationsAuthModal: React.FC<OperationsAuthModalProps> = ({
               <div className="flex-1 h-px bg-[#C7B89B]/60" />
             </div>
 
-            {/* Manual Login Form */}
-            <form onSubmit={handleLogin} className="space-y-4" noValidate>
+            {/* Mode Toggle: Sign In / Create Citizen Account */}
+            <div className="flex rounded-xl bg-[#F4F1E8] border border-[#C7B89B]/60 p-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('login');
+                  setError(null);
+                }}
+                disabled={isAnyLoading}
+                className={`flex-1 py-1.5 rounded-lg text-[11px] font-mono font-bold transition-colors cursor-pointer ${
+                  mode === 'login'
+                    ? 'bg-[#23483A] text-[#FAF9F3] shadow-sm'
+                    : 'text-[#536A72] hover:text-[#202622]'
+                }`}
+              >
+                Sign In
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('register');
+                  setError(null);
+                }}
+                disabled={isAnyLoading}
+                className={`flex-1 py-1.5 rounded-lg text-[11px] font-mono font-bold transition-colors cursor-pointer ${
+                  mode === 'register'
+                    ? 'bg-[#23483A] text-[#FAF9F3] shadow-sm'
+                    : 'text-[#536A72] hover:text-[#202622]'
+                }`}
+              >
+                Create Citizen Account
+              </button>
+            </div>
+
+            {/* Manual Login / Registration Form */}
+            <form onSubmit={handleSubmit} className="space-y-4" noValidate>
+              {mode === 'register' && (
+                <div>
+                  <label
+                    htmlFor="auth-name"
+                    className="text-xs font-mono font-bold text-[#202622] block mb-1.5"
+                  >
+                    Full Name
+                  </label>
+                  <div className="relative">
+                    <UserIcon className="w-4 h-4 text-[#536A72] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      id="auth-name"
+                      type="text"
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      placeholder="Aarav Sharma"
+                      autoComplete="name"
+                      disabled={isAnyLoading}
+                      className="w-full pl-9 pr-3 py-2.5 bg-[#F4F1E8] border border-[#C7B89B] rounded-xl text-xs font-mono text-[#202622] placeholder:text-[#536A72]/60 focus:outline-none focus:border-[#23483A] transition-colors disabled:opacity-50"
+                    />
+                  </div>
+                </div>
+              )}
+
               {/* Phone */}
               <div>
                 <label
@@ -298,15 +390,15 @@ export const OperationsAuthModal: React.FC<OperationsAuthModalProps> = ({
                 <button
                   type="submit"
                   disabled={isAnyLoading}
-                  className="flex-1 py-2.5 rounded-xl bg-[#536A72] text-[#FAF9F3] text-xs font-heading font-bold hover:bg-[#44555c] transition-all cursor-pointer shadow-sm disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-[#536A72] flex items-center justify-center space-x-2"
+                  className="flex-1 py-2.5 rounded-xl bg-[#23483A] text-[#FAF9F3] text-xs font-heading font-bold hover:bg-[#1b382d] transition-all cursor-pointer shadow-sm disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-[#23483A] flex items-center justify-center space-x-2"
                 >
                   {loading ? (
                     <>
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      <span>Authenticating...</span>
+                      <span>{mode === 'register' ? 'Creating Account...' : 'Authenticating...'}</span>
                     </>
                   ) : (
-                    <span>Log In to Operations</span>
+                    <span>{mode === 'register' ? 'Create Account & Sign In' : 'Sign In'}</span>
                   )}
                 </button>
 

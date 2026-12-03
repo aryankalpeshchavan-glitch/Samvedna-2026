@@ -1,62 +1,136 @@
-import { LocationData, LocationStatus } from '../types/emergency';
-import { Geolocation } from '@capacitor/geolocation';
 import { Capacitor } from '@capacitor/core';
+import { Geolocation } from '@capacitor/geolocation';
+import { LocationData } from '../types/emergency';
+
+export const NER_BOUNDS = {
+  latMin: 21.5,
+  latMax: 29.6,
+  lngMin: 87.9,
+  lngMax: 97.6,
+} as const;
+
+export function isValidCoordinate(lat: unknown, lng: unknown): lat is number {
+  return (
+    typeof lat === 'number' &&
+    typeof lng === 'number' &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lng >= -180 &&
+    lng <= 180
+  );
+}
+
+export function isWithinNerCoverage(lat: number | null, lng: number | null): boolean {
+  if (typeof lat !== 'number' || typeof lng !== 'number' || !isValidCoordinate(lat, lng)) return false;
+  return (
+    lat >= NER_BOUNDS.latMin &&
+    lat <= NER_BOUNDS.latMax &&
+    lng >= NER_BOUNDS.lngMin &&
+    lng <= NER_BOUNDS.lngMax
+  );
+}
 
 let cachedLocation: LocationData = {
   latitude: null,
   longitude: null,
+  accuracy: null,
+  source: 'none',
   status: 'REQUESTING_LOCATION',
 };
 
-export async function getCurrentLocation(): Promise<LocationData> {
-  // If we already have a detected location, return cached immediately
-  if (cachedLocation.status === 'LOCATION_DETECTED' && cachedLocation.latitude && cachedLocation.longitude) {
-    // Refresh in background
-    triggerBackgroundGps();
-    return cachedLocation;
-  }
+type LocationListener = (loc: LocationData) => void;
+const listeners = new Set<LocationListener>();
+let inFlightPromise: Promise<LocationData> | null = null;
 
-  // Try instant IP fallback first for zero-wait coordinates
-  const ipLocation = await tryIpFallback('REQUESTING_LOCATION');
-  
-  // Trigger hardware GPS fix
-  triggerBackgroundGps();
-
-  return ipLocation;
+export function subscribeLocation(listener: LocationListener): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
 }
 
-async function triggerBackgroundGps() {
+function updateCachedLocation(next: LocationData): LocationData {
+  cachedLocation = next;
+  listeners.forEach((fn) => {
+    try {
+      fn(next);
+    } catch {
+      // ignore listener error
+    }
+  });
+  return next;
+}
+
+function isPermissionDeniedError(err: any): boolean {
+  if (!err) return false;
+  if (err.code === 1) return true;
+  const msg = String(err.message || '').toLowerCase();
+  return msg.includes('denied') || msg.includes('permission');
+}
+
+async function tryNativeOrBrowserGps(forceFresh: boolean): Promise<{ ok: true; data: LocationData } | { ok: false; denied: boolean; message: string }> {
   try {
     if (Capacitor.isNativePlatform()) {
       const permission = await Geolocation.checkPermissions();
       if (permission.location !== 'granted') {
         const req = await Geolocation.requestPermissions();
         if (req.location !== 'granted') {
-          console.warn('Native GPS permission denied');
-          return;
+          return {
+            ok: false,
+            denied: true,
+            message: 'Location permission was denied. Enable GPS permission or select a Northeast India station manually.',
+          };
         }
       }
+    } else if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      return {
+        ok: false,
+        denied: false,
+        message: 'Browser geolocation is not supported on this device.',
+      };
     }
 
     const pos = await Geolocation.getCurrentPosition({
       enableHighAccuracy: true,
-      timeout: 6000,
-      maximumAge: 10000,
+      timeout: 8000,
+      maximumAge: forceFresh ? 0 : 15000,
     });
 
-    cachedLocation = {
-      latitude: pos.coords.latitude,
-      longitude: pos.coords.longitude,
-      accuracy: pos.coords.accuracy,
-      status: 'LOCATION_DETECTED',
-      timestamp: pos.timestamp,
+    const { latitude, longitude, accuracy } = pos.coords;
+    if (!isValidCoordinate(latitude, longitude)) {
+      return {
+        ok: false,
+        denied: false,
+        message: 'Device returned invalid GPS coordinates.',
+      };
+    }
+
+    return {
+      ok: true,
+      data: {
+        latitude,
+        longitude,
+        accuracy: typeof accuracy === 'number' && Number.isFinite(accuracy) ? accuracy : null,
+        source: 'gps',
+        status: 'LOCATION_DETECTED',
+        timestamp: pos.timestamp || Date.now(),
+      },
     };
   } catch (err: any) {
-    console.warn('GPS notice:', err.message || err);
+    const denied = isPermissionDeniedError(err);
+    return {
+      ok: false,
+      denied,
+      message: denied
+        ? 'Location permission was denied. Enable browser location access or choose a Northeast India region on the map.'
+        : err?.message || 'GPS position unavailable.',
+    };
   }
 }
 
-async function tryIpFallback(status: LocationStatus): Promise<LocationData> {
+async function tryIpFallback(): Promise<LocationData> {
   const apis = [
     'https://freeipapi.com/api/json',
     'https://ipwho.is/',
@@ -64,34 +138,90 @@ async function tryIpFallback(status: LocationStatus): Promise<LocationData> {
   ];
 
   for (const url of apis) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, { signal: controller.signal });
       if (res.ok) {
         const data = await res.json();
-        const lat = data.latitude ?? data.lat;
-        const lng = data.longitude ?? data.lng ?? data.lon;
-        if (lat !== undefined && lng !== undefined && !isNaN(Number(lat)) && !isNaN(Number(lng))) {
-          cachedLocation = {
-            latitude: Number(lat),
-            longitude: Number(lng),
-            accuracy: 3000,
+        const rawLat = data.latitude ?? data.lat;
+        const rawLng = data.longitude ?? data.lng ?? data.lon;
+        const lat = Number(rawLat);
+        const lng = Number(rawLng);
+        if (rawLat !== undefined && rawLng !== undefined && isValidCoordinate(lat, lng)) {
+          const city = [data.city || data.cityName, data.region || data.regionName, data.countryName || data.country_name]
+            .filter(Boolean)
+            .join(', ');
+          return {
+            latitude: lat,
+            longitude: lng,
+            accuracy: 5000,
+            addressName: city || undefined,
+            source: 'ip',
             status: 'LOCATION_DETECTED',
             timestamp: Date.now(),
           };
-          return cachedLocation;
         }
       }
-    } catch (e) {
-      console.warn(`IP location provider ${url} failed:`, e);
+    } catch {
+      // try next IP geolocation fallback
+    } finally {
+      clearTimeout(timer);
     }
   }
 
-  cachedLocation = {
+  return {
     latitude: null,
     longitude: null,
-    status,
+    accuracy: null,
+    source: 'none',
+    status: 'LOCATION_UNAVAILABLE',
+    errorMessage: 'Unable to determine your location automatically. Check location settings or pick a district on the map.',
   };
-  return cachedLocation;
+}
+
+export async function getCurrentLocation(forceFresh = false): Promise<LocationData> {
+  if (
+    !forceFresh &&
+    cachedLocation.status === 'LOCATION_DETECTED' &&
+    isValidCoordinate(cachedLocation.latitude, cachedLocation.longitude) &&
+    cachedLocation.source === 'gps' &&
+    cachedLocation.timestamp &&
+    Date.now() - cachedLocation.timestamp < 30000
+  ) {
+    return cachedLocation;
+  }
+
+  if (inFlightPromise && !forceFresh) {
+    return inFlightPromise;
+  }
+
+  const run = async (): Promise<LocationData> => {
+    const gps = await tryNativeOrBrowserGps(forceFresh);
+    if (gps.ok) {
+      return updateCachedLocation(gps.data);
+    }
+
+    if (gps.denied) {
+      return updateCachedLocation({
+        latitude: null,
+        longitude: null,
+        accuracy: null,
+        source: 'none',
+        status: 'PERMISSION_DENIED',
+        errorMessage: gps.message,
+      });
+    }
+
+    // GPS unavailable or timed out: try network IP fallback
+    const ipLoc = await tryIpFallback();
+    return updateCachedLocation(ipLoc);
+  };
+
+  inFlightPromise = run().finally(() => {
+    inFlightPromise = null;
+  });
+  return inFlightPromise;
 }
 
 export function getCachedLocation(): LocationData {

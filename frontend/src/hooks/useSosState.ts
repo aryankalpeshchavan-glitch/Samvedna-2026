@@ -1,6 +1,6 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
 import { SosState, SosPayload, IncidentCategory, SeverityLevel, SosStatusDetail } from '../types/emergency';
-import { getCurrentLocation } from '../services/location';
+import { getCurrentLocation, isValidCoordinate } from '../services/location';
 import { savePendingAction } from '../services/offlineStorage';
 import { getNetworkStatus } from '../services/network';
 import { createIncident, getStatus } from '../services/api';
@@ -97,15 +97,17 @@ export function useSosState() {
       } else {
         // Try real backend
         try {
-          const lat = location.latitude ?? 26.14;
-          const lng = location.longitude ?? 91.73;
+          const hasGps = isValidCoordinate(location.latitude, location.longitude);
+          const lat = hasGps ? (location.latitude as number) : 26.1445;
+          const lng = hasGps ? (location.longitude as number) : 91.7362;
           const backendType = mapCategoryToBackendType(incidentCategory);
           const intSeverity = mapSeverityToInteger(severity ?? 'HIGH');
 
-          // Preserve original specific category in description if mapped
+          // Preserve original specific category and disclose if coordinates could not be resolved from device GPS
+          const gpsTag = hasGps ? '' : '[UNVERIFIED GPS FALLBACK] ';
           const formattedDesc = incidentCategory && incidentCategory.toLowerCase() !== backendType
-            ? `[Category: ${incidentCategory}] ${note || `Emergency SOS ${payload.sosId}`}`
-            : (note || `Emergency SOS ${payload.sosId}`);
+            ? `${gpsTag}[Category: ${incidentCategory}] ${note || `Emergency SOS ${payload.sosId}`}`
+            : `${gpsTag}${note || `Emergency SOS ${payload.sosId}`}`;
 
           const res = await createIncident({
             type: backendType,

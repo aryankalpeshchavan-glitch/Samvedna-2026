@@ -17,12 +17,14 @@ Inference Engine:
 
 Guarantees:
   - risk_score in [0.0, 1.0]
-  - confidence in [0.0, 1.0] (dynamically computed, never hardcoded to 0.84)
+  - confidence in [0.0, 1.0] (dynamically computed, never hardcoded)
   - risk_level: HIGH (>= 0.7), MEDIUM (>= 0.4), LOW (< 0.4)
   - drivers: actual model feature importances, never fabricated
-  - deterministic fallback with data_status='fallback' if artifact unavailable
+  - returns None when environmental features are absent (never fabricates fake defaults)
+  - deterministic fallback with data_status='fallback' only if artifact is unavailable and valid features are supplied
 """
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import csv
 import json
 import logging
@@ -47,6 +49,24 @@ IMPORTANCE_FILE = Path(os.getenv(
 ))
 
 DEFAULT_THRESHOLD = float(os.getenv("ML_THRESHOLD", "0.87"))
+
+# Northeast India (NER) model coverage bounding box (Sikkim + 7 Sisters)
+NER_LAT_MIN = 21.5
+NER_LAT_MAX = 29.6
+NER_LNG_MIN = 87.9
+NER_LNG_MAX = 97.6
+NER_COVERAGE_MESSAGE = "Your current location is outside the presently supported model coverage."
+
+
+def is_within_ner_coverage(lat: float, lng: float) -> bool:
+    """Return True if coordinates fall within the supported Northeast India (NER) domain."""
+    if not (isinstance(lat, (int, float)) and isinstance(lng, (int, float))):
+        return False
+    if isinstance(lat, bool) or isinstance(lng, bool):
+        return False
+    if not (math.isfinite(lat) and math.isfinite(lng)):
+        return False
+    return (NER_LAT_MIN <= float(lat) <= NER_LAT_MAX) and (NER_LNG_MIN <= float(lng) <= NER_LNG_MAX)
 
 # 17 canonical model features in order
 FEATURES = [
@@ -139,12 +159,29 @@ class PredictionService:
         self._model_version = "xgboost_landslide_24h_200trees"
         self._threshold = DEFAULT_THRESHOLD
         self._loaded = False
+        self._load_error: Optional[str] = None
         self._parsed_trees: list[tuple] = []
         self._feature_importances: dict[str, float] = DEFAULT_IMPORTANCES.copy()
         self._xgb_booster = None
 
+    def get_status(self) -> dict[str, Any]:
+        """Return model readiness and metadata for diagnostics and /health."""
+        return {
+            "loaded": self.is_available,
+            "model_version": self._model_version,
+            "tree_count": len(self._parsed_trees),
+            "threshold": self._threshold,
+            "artifact_exists": MODEL_FILE.exists(),
+            "error": self._load_error,
+        }
+
     def load(self) -> bool:
         """Load model artifact and feature importance weights from disk."""
+        self._loaded = False
+        self._load_error = None
+        self._parsed_trees = []
+        self._xgb_booster = None
+
         # 1. Load feature importances
         if IMPORTANCE_FILE.exists():
             try:
@@ -163,8 +200,8 @@ class PredictionService:
 
         # 2. Check model file existence
         if not MODEL_FILE.exists():
-            logger.warning("[PREDICTION_SERVICE] Model artifact not found at %s. Service will use deterministic fallback.", MODEL_FILE)
-            self._loaded = False
+            self._load_error = f"Model artifact not found at {MODEL_FILE}"
+            logger.warning("[PREDICTION_SERVICE] %s. Service will require explicit features for deterministic fallback.", self._load_error)
             return False
 
         # 3. Load model artifact
@@ -173,13 +210,16 @@ class PredictionService:
                 model_json = json.load(f)
 
             trees = model_json.get("learner", {}).get("gradient_booster", {}).get("model", {}).get("trees", [])
-            if not trees:
-                logger.error("[PREDICTION_SERVICE] Invalid XGBoost JSON: no trees found in %s", MODEL_FILE)
-                self._loaded = False
+            if not isinstance(trees, list) or not trees:
+                self._load_error = f"Invalid XGBoost JSON: no trees found in {MODEL_FILE}"
+                logger.error("[PREDICTION_SERVICE] %s", self._load_error)
                 return False
 
             parsed = []
-            for t in trees:
+            required_keys = ("left_children", "right_children", "split_indices", "split_conditions", "default_left")
+            for idx, t in enumerate(trees):
+                if not isinstance(t, dict) or any(k not in t for k in required_keys):
+                    raise ValueError(f"Tree {idx} missing required XGBoost node arrays")
                 parsed.append((
                     t["left_children"],
                     t["right_children"],
@@ -199,6 +239,7 @@ class PredictionService:
                 self._xgb_booster = None
 
             self._loaded = True
+            self._load_error = None
             logger.info(
                 "[PREDICTION_SERVICE] Loaded %d XGBoost trees from %s (threshold=%.2f)",
                 len(self._parsed_trees),
@@ -208,7 +249,9 @@ class PredictionService:
             return True
 
         except Exception as e:
-            logger.error("[PREDICTION_SERVICE] Failed to parse model JSON: %s", e)
+            self._load_error = f"Failed to parse model JSON: {e}"
+            logger.error("[PREDICTION_SERVICE] %s", self._load_error)
+            self._parsed_trees = []
             self._loaded = False
             return False
 
@@ -236,6 +279,68 @@ class PredictionService:
         prob = 1.0 / (1.0 + math.exp(-logit))
         return prob
 
+    def _parse_optional_float(self, raw: Any, name: str, *, non_negative: bool = False, max_value: Optional[float] = None) -> float:
+        """Convert supplied feature value to a finite float or raise ValueError; None becomes math.nan."""
+        if raw is None:
+            return math.nan
+        if isinstance(raw, bool):
+            raise ValueError(f"Feature '{name}' must be numeric, not boolean")
+        try:
+            val = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Feature '{name}' must be a valid number") from exc
+        if not math.isfinite(val):
+            raise ValueError(f"Feature '{name}' must be finite (no NaN or Infinity)")
+        if non_negative and val < 0.0:
+            raise ValueError(f"Feature '{name}' must be >= 0")
+        if max_value is not None and val > max_value:
+            raise ValueError(f"Feature '{name}' must be <= {max_value}")
+        return val
+
+    def _build_feature_vector(self, features: dict[str, Any]) -> tuple[list[float], dict[str, float]]:
+        """
+        Build the 17-element canonical feature vector strictly from supplied environmental inputs.
+        Raises ValueError on malformed inputs; uses math.nan for omitted optional features so
+        XGBoost follows its trained default_left split directions instead of fabricating values.
+        """
+        non_neg_rain = {
+            "rainfall_24h", "rainfall_3day", "rainfall_7day", "rainfall_14day", "rainfall_30day",
+            "rainfall_previous_day", "rainfall_2day_lag", "rainfall_3day_lag",
+        }
+
+        normalized: dict[str, Any] = dict(features)
+        if "slope_mean_deg" not in normalized and "slope" in normalized:
+            normalized["slope_mean_deg"] = normalized["slope"]
+        if "elevation_mean_m" not in normalized and "elevation" in normalized:
+            normalized["elevation_mean_m"] = normalized["elevation"]
+
+        parsed: dict[str, float] = {}
+        for key in FEATURES:
+            if key in normalized and normalized[key] is not None:
+                if key in non_neg_rain or key in ("elevation_std_m", "slope_std_deg"):
+                    parsed[key] = self._parse_optional_float(normalized[key], key, non_negative=True)
+                elif key in ("slope_mean_deg", "slope_max_deg"):
+                    parsed[key] = self._parse_optional_float(normalized[key], key, non_negative=True, max_value=90.0)
+                elif key in ("heavy_rain_flag", "very_heavy_rain_flag"):
+                    flag_val = self._parse_optional_float(normalized[key], key, non_negative=True, max_value=1.0)
+                    parsed[key] = 1.0 if flag_val >= 0.5 else 0.0
+                else:
+                    parsed[key] = self._parse_optional_float(normalized[key], key)
+            else:
+                parsed[key] = math.nan
+
+        # Derive official IMD heavy-rain binary flags only when rainfall_24h is actually provided
+        r24 = parsed["rainfall_24h"]
+        if math.isfinite(r24):
+            if math.isnan(parsed["heavy_rain_flag"]):
+                parsed["heavy_rain_flag"] = 1.0 if r24 >= 64.5 else 0.0
+            if math.isnan(parsed["very_heavy_rain_flag"]):
+                parsed["very_heavy_rain_flag"] = 1.0 if r24 >= 115.6 else 0.0
+
+        vector = [parsed[k] for k in FEATURES]
+        finite_inputs = {k: v for k, v in parsed.items() if math.isfinite(v)}
+        return vector, finite_inputs
+
     def predict_hazard(
         self,
         lat: float,
@@ -245,60 +350,38 @@ class PredictionService:
         zone_id: Optional[str] = None,
     ) -> Optional[HazardPredictionResult]:
         """
-        Backend-facing hazard prediction.
-        If only lat/lng are supplied, use deterministic defaults.
+        Backend-facing hazard prediction using canonical 200-tree XGBoost model.
+        Returns None when legitimate environmental features are absent (never fabricates defaults).
+        Raises ValueError on invalid coordinates or invalid numeric feature inputs.
         """
+        if not (isinstance(lat, (int, float)) and isinstance(lng, (int, float))) or isinstance(lat, bool) or isinstance(lng, bool):
+            raise ValueError("Coordinates lat/lng must be numeric")
+        if not (math.isfinite(float(lat)) and math.isfinite(float(lng))):
+            raise ValueError("Coordinates lat/lng must be finite")
+        if not (-90.0 <= float(lat) <= 90.0) or not (-180.0 <= float(lng) <= 180.0):
+            raise ValueError("Coordinates out of valid geographic bounds")
 
-        # Create default features when none are provided
-        if features is None:
-            features = {}
+        if not features or not isinstance(features, dict):
+            return None
 
-        r24 = float(features.get("rainfall_24h", 60.0))
-        r3 = float(features.get("rainfall_3day", r24 * 1.5))
-        r7 = float(features.get("rainfall_7day", r24 * 2.2))
-        r14 = float(features.get("rainfall_14day", r24 * 2.8))
-        r30 = float(features.get("rainfall_30day", r24 * 3.5))
+        feature_vector, finite_inputs = self._build_feature_vector(features)
+        if not finite_inputs:
+            return None
 
-        r_prev = float(features.get("rainfall_previous_day", 45.0))
-        r_lag2 = float(features.get("rainfall_2day_lag", 35.0))
-        r_lag3 = float(features.get("rainfall_3day_lag", 30.0))
+        prediction_time = datetime.now(timezone.utc).isoformat()
 
-        elev_mean = float(features.get("elevation_mean_m", 450.0))
-        elev_min = float(features.get("elevation_min_m", elev_mean - 20))
-        elev_max = float(features.get("elevation_max_m", elev_mean + 25))
-        elev_std = float(features.get("elevation_std_m", 18.0))
-
-        slope_mean = float(features.get("slope_mean_deg", 24.0))
-        slope_max = float(features.get("slope_max_deg", 38.0))
-        slope_std = float(features.get("slope_std_deg", 8.0))
-
-        heavy_flag = 1.0 if r24 >= 64.5 else 0.0
-        v_heavy_flag = 1.0 if r24 >= 115.6 else 0.0
-
-        feature_vector = [
-            r24, r3, r7, r14, r30,
-            heavy_flag, v_heavy_flag,
-            r_prev, r_lag2, r_lag3,
-            elev_mean, elev_min, elev_max, elev_std,
-            slope_mean, slope_max, slope_std,
-        ]
-
-        try:
-            if self.is_available:
-                raw_prob = self._evaluate_trees(feature_vector)
-                risk_score = round(max(0.0, min(1.0, raw_prob)), 4)
-                confidence = round(max(risk_score, 1.0 - risk_score), 4)
-                data_status = "live"
-                model_version = self._model_version
-                threshold = self._threshold
-            else:
-                risk_score, confidence, data_status, model_version, threshold = \
-                    self._compute_fallback(r24, r7, slope_mean)
-
-        except Exception:
-            logger.exception("Prediction failed")
-            risk_score, confidence, data_status, model_version, threshold = \
-                self._compute_fallback(r24, r7, slope_mean)
+        if self.is_available:
+            raw_prob = self._evaluate_trees(feature_vector)
+            risk_score = round(max(0.0, min(1.0, raw_prob)), 4)
+            confidence = round(max(risk_score, 1.0 - risk_score), 4)
+            data_status = "live"
+            model_version = self._model_version
+            threshold = self._threshold
+        else:
+            fallback = self._compute_fallback(finite_inputs)
+            if fallback is None:
+                return None
+            risk_score, confidence, data_status, model_version, threshold = fallback
 
         risk_level = classify_risk_level(risk_score)
 
@@ -320,25 +403,37 @@ class PredictionService:
             threshold=threshold,
             feature_attributions=attributions,
             early_warning=(risk_score >= threshold),
+            prediction_time=prediction_time,
         )
 
-    def _compute_fallback(self, r24: float, r7: float, slope: float) -> tuple[float, float, str, str, float]:
-        """Clearly marked deterministic fallback based on physical precipitation and terrain thresholds."""
-        heuristic = (r24 / 200.0) * 0.5 + (r7 / 500.0) * 0.3 + (slope / 45.0) * 0.2
+    def _compute_fallback(self, finite_inputs: dict[str, float]) -> Optional[tuple[float, float, str, str, float]]:
+        """Deterministic physical threshold fallback used ONLY when model artifact is unavailable and inputs exist."""
+        r24 = finite_inputs.get("rainfall_24h")
+        r7 = finite_inputs.get("rainfall_7day")
+        slope = finite_inputs.get("slope_mean_deg")
+        if r24 is None and r7 is None and slope is None:
+            return None
+
+        r24_term = ((r24 or 0.0) / 200.0) * 0.5 if r24 is not None else 0.0
+        r7_term = ((r7 or 0.0) / 500.0) * 0.3 if r7 is not None else 0.0
+        slope_term = ((slope or 0.0) / 45.0) * 0.2 if slope is not None else 0.0
+        heuristic = r24_term + r7_term + slope_term
         score = round(min(1.0, max(0.0, heuristic)), 4)
-        # Dynamically computed confidence bounded in [0.55, 0.95], never hardcoded to 0.84
         conf = round(0.55 + (abs(score - 0.5) * 0.4), 4)
         return score, conf, "fallback", "deterministic_fallback_v1", 0.50
 
     def predict(self, **kwargs) -> Optional[HazardPredictionResult]:
         """Backwards-compatible keyword predict method."""
-        features = kwargs.get("features", {})
-        if not features:
-            features = kwargs
-        lat = float(features.get("lat", 0.0))
-        lng = float(features.get("lng", 0.0))
-        horizon_hours = int(features.get("horizon_hours", 24))
-        return self.predict_hazard(lat=lat, lng=lng, features=features, horizon_hours=horizon_hours)
+        features = kwargs.get("features")
+        if features is None:
+            features = {
+                k: v for k, v in kwargs.items()
+                if k not in ("lat", "lng", "horizon_hours", "zone_id")
+            }
+        lat = float(kwargs.get("lat", 0.0))
+        lng = float(kwargs.get("lng", 0.0))
+        horizon_hours = int(kwargs.get("horizon_hours", 24))
+        return self.predict_hazard(lat=lat, lng=lng, features=features or None, horizon_hours=horizon_hours)
 
 
 # Module-level singleton
